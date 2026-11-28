@@ -3,6 +3,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 class WsaGuard {
 public:
@@ -104,6 +105,25 @@ SocketGuard acceptClient(SOCKET listenSock, std::string& clientIp) {
     return SocketGuard{raw};
 }
 
+bool receiveTextMessage(SOCKET clientSock, std::string& message) {
+    std::vector<char> buffer(1024);
+    message.clear();
+
+    while (true) {
+        int bytesRead = recv(clientSock, buffer.data(), static_cast<int>(buffer.size()), 0);
+        if (bytesRead == SOCKET_ERROR) {
+            std::cerr << "recv() failed with error: " << WSAGetLastError() << '\n';
+            return false;
+        }
+        if (bytesRead == 0) {
+            break;
+        }
+        message.append(buffer.data(), static_cast<std::size_t>(bytesRead));
+    }
+
+    return true;
+}
+
 int main() {
     constexpr unsigned short kPort = 5000;
 
@@ -124,6 +144,13 @@ int main() {
         }
 
         std::cout << "Client connected from " << clientIp << '\n';
+
+        std::string message;
+        if (!receiveTextMessage(clientSock.get(), message)) {
+            return 1;
+        }
+
+        std::cout << "Received: " << message << '\n';
     } catch (const std::exception& ex) {
         std::cerr << ex.what() << '\n';
         return 1;

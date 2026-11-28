@@ -91,9 +91,24 @@ bool connectToServer(SOCKET sock, const std::string& ip, unsigned short port) {
     return true;
 }
 
+bool sendTextMessage(SOCKET sock, const std::string& message) {
+    std::size_t totalSent = 0;
+    while (totalSent < message.size()) {
+        int remaining = static_cast<int>(message.size() - totalSent);
+        int sent = send(sock, message.data() + totalSent, remaining, 0);
+        if (sent == SOCKET_ERROR) {
+            std::cerr << "send() failed with error: " << WSAGetLastError() << '\n';
+            return false;
+        }
+        totalSent += static_cast<std::size_t>(sent);
+    }
+    return true;
+}
+
 int main(int argc, char* argv[]) {
     constexpr unsigned short kPort = 5000;
     std::string serverIp = (argc >= 2) ? argv[1] : "127.0.0.1";
+    std::string message = (argc >= 3) ? argv[2] : "Hello from wifi-share!";
 
     try {
         WsaGuard wsa;
@@ -108,6 +123,12 @@ int main(int argc, char* argv[]) {
         }
 
         std::cout << "Connected to " << serverIp << ":" << kPort << '\n';
+
+        if (!sendTextMessage(sock.get(), message)) {
+            return 1;
+        }
+
+        std::cout << "Sent: " << message << '\n';
     } catch (const std::exception& ex) {
         std::cerr << ex.what() << '\n';
         return 1;
