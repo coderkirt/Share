@@ -1,8 +1,10 @@
 #include <winsock2.h>
 
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 class WsaGuard {
 public:
@@ -91,11 +93,34 @@ bool connectToServer(SOCKET sock, const std::string& ip, unsigned short port) {
     return true;
 }
 
-bool sendTextMessage(SOCKET sock, const std::string& message) {
+bool readSmallFile(const std::string& path, std::vector<char>& data) {
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file) {
+        std::cerr << "Failed to open file: " << path << '\n';
+        return false;
+    }
+
+    std::streamsize size = file.tellg();
+    if (size < 0) {
+        std::cerr << "Failed to determine file size: " << path << '\n';
+        return false;
+    }
+
+    file.seekg(0, std::ios::beg);
+    data.resize(static_cast<std::size_t>(size));
+    if (size > 0 && !file.read(data.data(), size)) {
+        std::cerr << "Failed to read file: " << path << '\n';
+        return false;
+    }
+
+    return true;
+}
+
+bool sendAll(SOCKET sock, const char* data, std::size_t size) {
     std::size_t totalSent = 0;
-    while (totalSent < message.size()) {
-        int remaining = static_cast<int>(message.size() - totalSent);
-        int sent = send(sock, message.data() + totalSent, remaining, 0);
+    while (totalSent < size) {
+        int remaining = static_cast<int>(size - totalSent);
+        int sent = send(sock, data + totalSent, remaining, 0);
         if (sent == SOCKET_ERROR) {
             std::cerr << "send() failed with error: " << WSAGetLastError() << '\n';
             return false;
@@ -107,8 +132,18 @@ bool sendTextMessage(SOCKET sock, const std::string& message) {
 
 int main(int argc, char* argv[]) {
     constexpr unsigned short kPort = 5000;
-    std::string serverIp = (argc >= 2) ? argv[1] : "127.0.0.1";
-    std::string message = (argc >= 3) ? argv[2] : "Hello from wifi-share!";
+    if (argc < 3) {
+        std::cerr << "Usage: " << argv[0] << " <server_ip> <file_path>\n";
+        return 1;
+    }
+
+    std::string serverIp = argv[1];
+    std::string filePath = argv[2];
+
+    std::vector<char> fileData;
+    if (!readSmallFile(filePath, fileData)) {
+        return 1;
+    }
 
     try {
         WsaGuard wsa;
@@ -124,11 +159,11 @@ int main(int argc, char* argv[]) {
 
         std::cout << "Connected to " << serverIp << ":" << kPort << '\n';
 
-        if (!sendTextMessage(sock.get(), message)) {
+        if (!sendAll(sock.get(), fileData.data(), fileData.size())) {
             return 1;
         }
 
-        std::cout << "Sent: " << message << '\n';
+        std::cout << "Sent " << fileData.size() << " bytes from " << filePath << '\n';
     } catch (const std::exception& ex) {
         std::cerr << ex.what() << '\n';
         return 1;
