@@ -1,5 +1,6 @@
 #include <winsock2.h>
 
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -105,9 +106,15 @@ SocketGuard acceptClient(SOCKET listenSock, std::string& clientIp) {
     return SocketGuard{raw};
 }
 
-bool receiveTextMessage(SOCKET clientSock, std::string& message) {
-    std::vector<char> buffer(1024);
-    message.clear();
+bool receiveFile(SOCKET clientSock, const std::string& outputPath, std::size_t& totalBytes) {
+    std::ofstream outFile(outputPath, std::ios::binary);
+    if (!outFile) {
+        std::cerr << "Failed to open output file: " << outputPath << '\n';
+        return false;
+    }
+
+    std::vector<char> buffer(4096);
+    totalBytes = 0;
 
     while (true) {
         int bytesRead = recv(clientSock, buffer.data(), static_cast<int>(buffer.size()), 0);
@@ -118,14 +125,21 @@ bool receiveTextMessage(SOCKET clientSock, std::string& message) {
         if (bytesRead == 0) {
             break;
         }
-        message.append(buffer.data(), static_cast<std::size_t>(bytesRead));
+
+        outFile.write(buffer.data(), bytesRead);
+        if (!outFile) {
+            std::cerr << "Failed to write to output file: " << outputPath << '\n';
+            return false;
+        }
+        totalBytes += static_cast<std::size_t>(bytesRead);
     }
 
     return true;
 }
 
-int main() {
+int main(int argc, char* argv[]) {
     constexpr unsigned short kPort = 5000;
+    std::string outputPath = (argc >= 2) ? argv[1] : "received_file";
 
     try {
         WsaGuard wsa;
@@ -145,12 +159,12 @@ int main() {
 
         std::cout << "Client connected from " << clientIp << '\n';
 
-        std::string message;
-        if (!receiveTextMessage(clientSock.get(), message)) {
+        std::size_t totalBytes = 0;
+        if (!receiveFile(clientSock.get(), outputPath, totalBytes)) {
             return 1;
         }
 
-        std::cout << "Received: " << message << '\n';
+        std::cout << "Saved " << totalBytes << " bytes to " << outputPath << '\n';
     } catch (const std::exception& ex) {
         std::cerr << ex.what() << '\n';
         return 1;
