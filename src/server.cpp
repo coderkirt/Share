@@ -1,77 +1,28 @@
-#include <winsock2.h>
+#include "common.hpp"
 
+#include <algorithm>
 #include <fstream>
 #include <iostream>
-#include <stdexcept>
 #include <string>
 #include <vector>
 
-class WsaGuard {
-public:
-    WsaGuard() {
-        WSADATA data{};
-        int result = WSAStartup(MAKEWORD(2, 2), &data);
-        if (result != 0) {
-            throw std::runtime_error("WSAStartup failed with error: " + std::to_string(result));
-        }
-    }
-
-    ~WsaGuard() {
-        WSACleanup();
-    }
-
-    WsaGuard(const WsaGuard&) = delete;
-    WsaGuard& operator=(const WsaGuard&) = delete;
-};
-
-class SocketGuard {
-public:
-    explicit SocketGuard(SOCKET sock = INVALID_SOCKET) : sock_(sock) {}
-
-    ~SocketGuard() {
-        if (sock_ != INVALID_SOCKET) {
-            closesocket(sock_);
-        }
-    }
-
-    SocketGuard(const SocketGuard&) = delete;
-    SocketGuard& operator=(const SocketGuard&) = delete;
-
-    SocketGuard(SocketGuard&& other) noexcept : sock_(other.sock_) {
-        other.sock_ = INVALID_SOCKET;
-    }
-
-    SocketGuard& operator=(SocketGuard&& other) noexcept {
-        if (this != &other) {
-            if (sock_ != INVALID_SOCKET) {
-                closesocket(sock_);
-            }
-            sock_ = other.sock_;
-            other.sock_ = INVALID_SOCKET;
-        }
-        return *this;
-    }
-
-    SOCKET get() const {
-        return sock_;
-    }
-
-    bool valid() const {
-        return sock_ != INVALID_SOCKET;
-    }
-
-private:
-    SOCKET sock_;
-};
+namespace {
 
 SocketGuard createListenSocket(unsigned short port) {
     SOCKET raw = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (raw == INVALID_SOCKET) {
-        std::cerr << "socket() failed with error: " << WSAGetLastError() << '\n';
+        printWsaError("socket()", WSAGetLastError());
         return SocketGuard{};
     }
 
     SocketGuard sock{raw};
+
+    BOOL reuse = TRUE;
+    if (setsockopt(sock.get(), SOL_SOCKET, SO_REUSEADDR,
+                   reinterpret_cast<const char*>(&reuse), sizeof(reuse)) == SOCKET_ERROR) {
+        printWsaError("setsockopt(SO_REUSEADDR)", WSAGetLastError());
+        return SocketGuard{};
+    }
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
@@ -79,12 +30,12 @@ SocketGuard createListenSocket(unsigned short port) {
     addr.sin_port = htons(port);
 
     if (bind(sock.get(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
-        std::cerr << "bind() failed with error: " << WSAGetLastError() << '\n';
+        printWsaError("bind()", WSAGetLastError());
         return SocketGuard{};
     }
 
     if (listen(sock.get(), SOMAXCONN) == SOCKET_ERROR) {
-        std::cerr << "listen() failed with error: " << WSAGetLastError() << '\n';
+        printWsaError("listen()", WSAGetLastError());
         return SocketGuard{};
     }
 
@@ -97,7 +48,7 @@ SocketGuard acceptClient(SOCKET listenSock, std::string& clientIp) {
 
     SOCKET raw = accept(listenSock, reinterpret_cast<sockaddr*>(&clientAddr), &addrLen);
     if (raw == INVALID_SOCKET) {
-        std::cerr << "accept() failed with error: " << WSAGetLastError() << '\n';
+        printWsaError("accept()", WSAGetLastError());
         return SocketGuard{};
     }
 
@@ -106,50 +57,93 @@ SocketGuard acceptClient(SOCKET listenSock, std::string& clientIp) {
     return SocketGuard{raw};
 }
 
-bool receiveFile(SOCKET clientSock, const std::string& outputPath, std::size_t& totalBytes) {
+std::string buildOutputPath(const std::string& outputDir, const std::string& fileName) {
+    if (outputDir.empty() || outputDir == ".") {
+        return fileName;
+    }
+    char lastChar = outputDir.back();
+    if (lastChar == '/' || lastChar == '\\') {
+        return outputDir + fileName;
+    }
+    return outputDir + "\\" + fileName;
+}
+
+bool receiveFileInChunks(SOCKET clientSock, const std::string& outputPath, std::uint64_t fileSize) {
     std::ofstream outFile(outputPath, std::ios::binary);
     if (!outFile) {
         std::cerr << "Failed to open output file: " << outputPath << '\n';
         return false;
     }
 
-    std::vector<char> buffer(4096);
-    totalBytes = 0;
+    std::vector<char> buffer(kChunkSize);
+    std::uint64_t totalReceived = 0;
+    int lastPercent = -1;
 
-    while (true) {
-        int bytesRead = recv(clientSock, buffer.data(), static_cast<int>(buffer.size()), 0);
+    if (fileSize == 0) {
+        printProgressBar(0, 0, "Receiving");
+        return true;
+    }
+
+    while (totalReceived < fileSize) {
+        int toRead = static_cast<int>(
+            std::min<std::uint64_t>(kChunkSize, fileSize - totalReceived));
+        int bytesRead = recv(clientSock, buffer.data(), toRead, 0);
         if (bytesRead == SOCKET_ERROR) {
-            std::cerr << "recv() failed with error: " << WSAGetLastError() << '\n';
+            std::cerr << '\n';
+            printWsaError("recv()", WSAGetLastError());
             return false;
         }
         if (bytesRead == 0) {
-            break;
+            std::cerr << "\nClient disconnected before transfer finished.\n";
+            return false;
         }
 
         outFile.write(buffer.data(), bytesRead);
         if (!outFile) {
-            std::cerr << "Failed to write to output file: " << outputPath << '\n';
+            std::cerr << "\nFailed to write to output file: " << outputPath << '\n';
             return false;
         }
-        totalBytes += static_cast<std::size_t>(bytesRead);
+
+        totalReceived += static_cast<std::uint64_t>(bytesRead);
+        int percent = static_cast<int>((totalReceived * 100) / fileSize);
+        if (percent != lastPercent || totalReceived == fileSize) {
+            printProgressBar(totalReceived, fileSize, "Receiving");
+            lastPercent = percent;
+        }
     }
 
     return true;
 }
 
+}
+
 int main(int argc, char* argv[]) {
-    constexpr unsigned short kPort = 5000;
-    std::string outputPath = (argc >= 2) ? argv[1] : "received_file";
+    std::string outputDir = (argc >= 2) ? argv[1] : ".";
+    unsigned short port = kDefaultPort;
+
+    if (argc >= 3) {
+        try {
+            int parsed = std::stoi(argv[2]);
+            if (parsed <= 0 || parsed > 65535) {
+                std::cerr << "Port must be between 1 and 65535.\n";
+                return 1;
+            }
+            port = static_cast<unsigned short>(parsed);
+        } catch (const std::exception&) {
+            std::cerr << "Invalid port number: " << argv[2] << '\n';
+            return 1;
+        }
+    }
 
     try {
         WsaGuard wsa;
 
-        SocketGuard listenSock = createListenSocket(kPort);
+        SocketGuard listenSock = createListenSocket(port);
         if (!listenSock.valid()) {
             return 1;
         }
 
-        std::cout << "Listening on port " << kPort << "...\n";
+        std::cout << "Listening on port " << port << "...\n";
 
         std::string clientIp;
         SocketGuard clientSock = acceptClient(listenSock.get(), clientIp);
@@ -159,12 +153,20 @@ int main(int argc, char* argv[]) {
 
         std::cout << "Client connected from " << clientIp << '\n';
 
-        std::size_t totalBytes = 0;
-        if (!receiveFile(clientSock.get(), outputPath, totalBytes)) {
+        std::string fileName;
+        std::uint64_t fileSize = 0;
+        if (!recvFileHeader(clientSock.get(), fileName, fileSize)) {
             return 1;
         }
 
-        std::cout << "Saved " << totalBytes << " bytes to " << outputPath << '\n';
+        std::string outputPath = buildOutputPath(outputDir, fileName);
+        std::cout << "Incoming file: " << fileName << " (" << formatBytes(fileSize) << ")\n";
+
+        if (!receiveFileInChunks(clientSock.get(), outputPath, fileSize)) {
+            return 1;
+        }
+
+        std::cout << "Saved to " << outputPath << '\n';
     } catch (const std::exception& ex) {
         std::cerr << ex.what() << '\n';
         return 1;
