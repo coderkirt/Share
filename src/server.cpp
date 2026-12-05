@@ -1,4 +1,7 @@
 #include "common.hpp"
+#include "sha256.hpp"
+
+#include <windows.h>
 
 #include <algorithm>
 #include <fstream>
@@ -57,82 +60,129 @@ SocketGuard acceptClient(SOCKET listenSock, std::string& clientIp) {
     return SocketGuard{raw};
 }
 
-std::string buildOutputPath(const std::string& outputDir, const std::string& fileName) {
-    if (outputDir.empty() || outputDir == ".") {
-        return fileName;
+std::string parentDirectory(const std::string& filePath) {
+    std::size_t pos = filePath.find_last_of("\\/");
+    if (pos == std::string::npos) {
+        return "";
     }
-    char lastChar = outputDir.back();
-    if (lastChar == '/' || lastChar == '\\') {
-        return outputDir + fileName;
-    }
-    return outputDir + "\\" + fileName;
+    return filePath.substr(0, pos);
 }
 
-bool receiveFileInChunks(SOCKET clientSock, const std::string& outputPath, std::uint64_t fileSize) {
-    std::ofstream outFile(outputPath, std::ios::binary);
-    if (!outFile) {
-        std::cerr << "Failed to open output file: " << outputPath << '\n';
+bool receiveFileInChunks(SOCKET clientSock,
+                         const std::string& outputPath,
+                         std::uint64_t fileSize,
+                         const std::string& expectedSha256) {
+    std::string dir = parentDirectory(outputPath);
+    if (!ensureDirectoryExists(dir)) {
         return false;
     }
 
-    std::vector<char> buffer(kChunkSize);
-    std::uint64_t totalReceived = 0;
-    int lastPercent = -1;
-
-    if (fileSize == 0) {
-        printProgressBar(0, 0, "Receiving");
-        return true;
-    }
-
-    while (totalReceived < fileSize) {
-        int toRead = static_cast<int>(
-            std::min<std::uint64_t>(kChunkSize, fileSize - totalReceived));
-        int bytesRead = recv(clientSock, buffer.data(), toRead, 0);
-        if (bytesRead == SOCKET_ERROR) {
-            std::cerr << '\n';
-            printWsaError("recv()", WSAGetLastError());
-            return false;
-        }
-        if (bytesRead == 0) {
-            std::cerr << "\nClient disconnected before transfer finished.\n";
-            return false;
-        }
-
-        outFile.write(buffer.data(), bytesRead);
+    {
+        std::ofstream outFile(outputPath, std::ios::binary | std::ios::trunc);
         if (!outFile) {
-            std::cerr << "\nFailed to write to output file: " << outputPath << '\n';
+            std::cerr << "Failed to open output file: " << outputPath << '\n';
             return false;
         }
 
-        totalReceived += static_cast<std::uint64_t>(bytesRead);
-        int percent = static_cast<int>((totalReceived * 100) / fileSize);
-        if (percent != lastPercent || totalReceived == fileSize) {
-            printProgressBar(totalReceived, fileSize, "Receiving");
-            lastPercent = percent;
+        Sha256 hasher;
+        std::vector<char> buffer(kChunkSize);
+        std::uint64_t totalReceived = 0;
+        int lastPercent = -1;
+
+        if (fileSize == 0) {
+            printProgressBar(0, 0, "Receiving");
+        }
+
+        while (totalReceived < fileSize) {
+            int toRead = static_cast<int>(
+                std::min<std::uint64_t>(kChunkSize, fileSize - totalReceived));
+            int bytesRead = recv(clientSock, buffer.data(), toRead, 0);
+            if (bytesRead == SOCKET_ERROR) {
+                int err = WSAGetLastError();
+                std::cerr << '\n';
+                if (isDisconnectError(err)) {
+                    std::cerr << "Client disconnected mid-transfer. Removing incomplete file.\n";
+                } else {
+                    printWsaError("recv()", err);
+                }
+                outFile.close();
+                DeleteFileA(outputPath.c_str());
+                return false;
+            }
+            if (bytesRead == 0) {
+                std::cerr << "\nClient disconnected mid-transfer. Removing incomplete file.\n";
+                outFile.close();
+                DeleteFileA(outputPath.c_str());
+                return false;
+            }
+
+            outFile.write(buffer.data(), bytesRead);
+            if (!outFile) {
+                std::cerr << "\nFailed to write to output file: " << outputPath << '\n';
+                outFile.close();
+                DeleteFileA(outputPath.c_str());
+                return false;
+            }
+
+            hasher.update(reinterpret_cast<const std::uint8_t*>(buffer.data()),
+                          static_cast<std::size_t>(bytesRead));
+            totalReceived += static_cast<std::uint64_t>(bytesRead);
+
+            int percent = static_cast<int>((totalReceived * 100) / fileSize);
+            if (percent != lastPercent || totalReceived == fileSize) {
+                printProgressBar(totalReceived, fileSize, "Receiving");
+                lastPercent = percent;
+            }
+        }
+
+        std::string actualSha256 = hasher.finalHex();
+        if (actualSha256 != expectedSha256) {
+            std::cerr << "SHA-256 mismatch for " << outputPath << " (expected "
+                      << expectedSha256 << ", got " << actualSha256
+                      << "). Removing corrupted file.\n";
+            outFile.close();
+            DeleteFileA(outputPath.c_str());
+            return false;
         }
     }
 
     return true;
 }
 
+bool parsePort(const std::string& text, unsigned short& portOut) {
+    try {
+        int parsed = std::stoi(text);
+        if (parsed <= 0 || parsed > 65535) {
+            std::cerr << "Port must be between 1 and 65535.\n";
+            return false;
+        }
+        portOut = static_cast<unsigned short>(parsed);
+        return true;
+    } catch (const std::exception&) {
+        std::cerr << "Invalid port number: " << text << '\n';
+        return false;
+    }
+}
+
 }
 
 int main(int argc, char* argv[]) {
-    std::string outputDir = (argc >= 2) ? argv[1] : ".";
+    std::string outputDir = ".";
     unsigned short port = kDefaultPort;
 
-    if (argc >= 3) {
-        try {
-            int parsed = std::stoi(argv[2]);
-            if (parsed <= 0 || parsed > 65535) {
-                std::cerr << "Port must be between 1 and 65535.\n";
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "-p" || arg == "--port") {
+            if (i + 1 >= argc || !parsePort(argv[++i], port)) {
                 return 1;
             }
-            port = static_cast<unsigned short>(parsed);
-        } catch (const std::exception&) {
-            std::cerr << "Invalid port number: " << argv[2] << '\n';
-            return 1;
+        } else {
+            outputDir = arg;
         }
+    }
+
+    if (!ensureDirectoryExists(outputDir)) {
+        return 1;
     }
 
     try {
@@ -153,20 +203,42 @@ int main(int argc, char* argv[]) {
 
         std::cout << "Client connected from " << clientIp << '\n';
 
-        std::string fileName;
-        std::uint64_t fileSize = 0;
-        if (!recvFileHeader(clientSock.get(), fileName, fileSize)) {
+        std::uint32_t fileCount = 0;
+        RecvStatus batchStatus = recvBatchHeader(clientSock.get(), fileCount);
+        if (batchStatus != RecvStatus::Ok) {
+            if (batchStatus == RecvStatus::Closed) {
+                std::cerr << "Client disconnected before sending batch header.\n";
+            }
             return 1;
         }
 
-        std::string outputPath = buildOutputPath(outputDir, fileName);
-        std::cout << "Incoming file: " << fileName << " (" << formatBytes(fileSize) << ")\n";
+        std::cout << "Incoming batch: " << fileCount << " file(s)\n";
 
-        if (!receiveFileInChunks(clientSock.get(), outputPath, fileSize)) {
-            return 1;
+        for (std::uint32_t i = 0; i < fileCount; ++i) {
+            std::string relPath;
+            std::uint64_t fileSize = 0;
+            std::string expectedSha256;
+
+            RecvStatus headerStatus = recvFileHeader(clientSock.get(), relPath, fileSize, expectedSha256);
+            if (headerStatus != RecvStatus::Ok) {
+                if (headerStatus == RecvStatus::Closed) {
+                    std::cerr << "Client disconnected before file " << (i + 1) << ".\n";
+                }
+                return 1;
+            }
+
+            std::string outputPath = joinWindowsPath(outputDir, relPath);
+            std::cout << "[" << (i + 1) << "/" << fileCount << "] "
+                      << relPath << " (" << formatBytes(fileSize) << ")\n";
+
+            if (!receiveFileInChunks(clientSock.get(), outputPath, fileSize, expectedSha256)) {
+                return 1;
+            }
+
+            std::cout << "Saved and verified (SHA-256: " << expectedSha256.substr(0, 12) << "...)\n";
         }
 
-        std::cout << "Saved to " << outputPath << '\n';
+        std::cout << "Batch complete.\n";
     } catch (const std::exception& ex) {
         std::cerr << ex.what() << '\n';
         return 1;
