@@ -7,7 +7,6 @@
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
-#include <vector>
 
 namespace {
 
@@ -37,6 +36,91 @@ std::uint64_t readUint64BE(const std::uint8_t* in) {
         value = (value << 8) | static_cast<std::uint64_t>(in[i]);
     }
     return value;
+}
+
+class HandleGuard {
+public:
+    explicit HandleGuard(HANDLE handle = INVALID_HANDLE_VALUE) : handle_(handle) {}
+    ~HandleGuard() {
+        if (handle_ != INVALID_HANDLE_VALUE && handle_ != nullptr) {
+            CloseHandle(handle_);
+        }
+    }
+    HandleGuard(const HandleGuard&) = delete;
+    HandleGuard& operator=(const HandleGuard&) = delete;
+    HANDLE get() const { return handle_; }
+    bool valid() const { return handle_ != INVALID_HANDLE_VALUE && handle_ != nullptr; }
+
+private:
+    HANDLE handle_;
+};
+
+class FindGuard {
+public:
+    explicit FindGuard(HANDLE handle = INVALID_HANDLE_VALUE) : handle_(handle) {}
+    ~FindGuard() {
+        if (handle_ != INVALID_HANDLE_VALUE) {
+            FindClose(handle_);
+        }
+    }
+    FindGuard(const FindGuard&) = delete;
+    FindGuard& operator=(const FindGuard&) = delete;
+    HANDLE get() const { return handle_; }
+    bool valid() const { return handle_ != INVALID_HANDLE_VALUE; }
+
+private:
+    HANDLE handle_;
+};
+
+std::string trimTrailingSlashes(std::string path) {
+    while (path.size() > 1 && (path.back() == '\\' || path.back() == '/')) {
+        if (path.size() == 3 && path[1] == ':') {
+            break;
+        }
+        path.pop_back();
+    }
+    return path;
+}
+
+bool collectDirectoryRecursive(const std::string& diskDir,
+                               const std::string& relDir,
+                               std::vector<FileEntry>& outEntries) {
+    std::string pattern = diskDir + "\\*";
+    WIN32_FIND_DATAA findData{};
+    FindGuard finder(FindFirstFileA(pattern.c_str(), &findData));
+    if (!finder.valid()) {
+        std::cerr << "Failed to list directory: " << diskDir << '\n';
+        return false;
+    }
+
+    do {
+        std::string name = findData.cFileName;
+        if (name == "." || name == "..") {
+            continue;
+        }
+
+        std::string childDisk = diskDir + "\\" + name;
+        std::string childRel = relDir.empty() ? name : (relDir + "/" + name);
+
+        if ((findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            if (!collectDirectoryRecursive(childDisk, childRel, outEntries)) {
+                return false;
+            }
+        } else {
+            ULARGE_INTEGER largeSize{};
+            largeSize.LowPart = findData.nFileSizeLow;
+            largeSize.HighPart = findData.nFileSizeHigh;
+            outEntries.push_back(FileEntry{childDisk, childRel, largeSize.QuadPart});
+        }
+    } while (FindNextFileA(finder.get(), &findData) != 0);
+
+    DWORD err = GetLastError();
+    if (err != ERROR_NO_MORE_FILES) {
+        std::cerr << "Error scanning directory " << diskDir << " (code " << err << ")\n";
+        return false;
+    }
+
+    return true;
 }
 
 }
@@ -111,13 +195,23 @@ void printWsaError(const std::string& context, int errorCode) {
     std::cerr << context << " failed (" << errorCode << "): " << formatWsaError(errorCode) << '\n';
 }
 
+bool isDisconnectError(int errorCode) {
+    return errorCode == WSAECONNRESET || errorCode == WSAECONNABORTED ||
+           errorCode == WSAESHUTDOWN || errorCode == WSAENOTCONN;
+}
+
 bool sendAll(SOCKET sock, const char* data, std::size_t size) {
     std::size_t totalSent = 0;
     while (totalSent < size) {
-        int chunk = static_cast<int>(std::min<std::size_t>(size - totalSent, 65536));
+        int chunk = static_cast<int>(std::min<std::size_t>(size - totalSent, kChunkSize));
         int sent = send(sock, data + totalSent, chunk, 0);
         if (sent == SOCKET_ERROR) {
-            printWsaError("send()", WSAGetLastError());
+            int err = WSAGetLastError();
+            if (isDisconnectError(err)) {
+                std::cerr << "Peer disconnected during send.\n";
+            } else {
+                printWsaError("send()", err);
+            }
             return false;
         }
         totalSent += static_cast<std::size_t>(sent);
@@ -125,88 +219,252 @@ bool sendAll(SOCKET sock, const char* data, std::size_t size) {
     return true;
 }
 
-bool recvAll(SOCKET sock, char* data, std::size_t size) {
+RecvStatus recvAll(SOCKET sock, char* data, std::size_t size) {
     std::size_t totalRead = 0;
     while (totalRead < size) {
-        int remaining = static_cast<int>(std::min<std::size_t>(size - totalRead, 65536));
+        int remaining = static_cast<int>(std::min<std::size_t>(size - totalRead, kChunkSize));
         int bytesRead = recv(sock, data + totalRead, remaining, 0);
         if (bytesRead == SOCKET_ERROR) {
-            printWsaError("recv()", WSAGetLastError());
-            return false;
+            int err = WSAGetLastError();
+            if (isDisconnectError(err)) {
+                return RecvStatus::Closed;
+            }
+            printWsaError("recv()", err);
+            return RecvStatus::Error;
         }
         if (bytesRead == 0) {
-            std::cerr << "Connection closed unexpectedly by peer.\n";
-            return false;
+            return RecvStatus::Closed;
         }
         totalRead += static_cast<std::size_t>(bytesRead);
     }
-    return true;
+    return RecvStatus::Ok;
 }
 
-bool sendFileHeader(SOCKET sock, const std::string& fileName, std::uint64_t fileSize) {
-    if (fileName.empty() || fileName.size() > 4096) {
-        std::cerr << "Invalid file name length for header.\n";
+bool sendBatchHeader(SOCKET sock, std::uint32_t fileCount) {
+    std::uint8_t buf[4]{};
+    writeUint32BE(buf, fileCount);
+    return sendAll(sock, reinterpret_cast<const char*>(buf), sizeof(buf));
+}
+
+RecvStatus recvBatchHeader(SOCKET sock, std::uint32_t& fileCount) {
+    std::uint8_t buf[4]{};
+    RecvStatus status = recvAll(sock, reinterpret_cast<char*>(buf), sizeof(buf));
+    if (status != RecvStatus::Ok) {
+        return status;
+    }
+    fileCount = readUint32BE(buf);
+    return RecvStatus::Ok;
+}
+
+bool sendFileHeader(SOCKET sock, const std::string& relativePath,
+                    std::uint64_t fileSize, const std::string& sha256Hex) {
+    if (relativePath.empty() || relativePath.size() > 4096) {
+        std::cerr << "Invalid path length for header.\n";
+        return false;
+    }
+    if (sha256Hex.size() != kSha256HexLen) {
+        std::cerr << "Invalid SHA-256 digest length.\n";
         return false;
     }
 
     std::uint8_t meta[12]{};
-    writeUint32BE(meta, static_cast<std::uint32_t>(fileName.size()));
+    writeUint32BE(meta, static_cast<std::uint32_t>(relativePath.size()));
     writeUint64BE(meta + 4, fileSize);
 
     if (!sendAll(sock, reinterpret_cast<const char*>(meta), sizeof(meta))) {
         return false;
     }
-    return sendAll(sock, fileName.data(), fileName.size());
+    if (!sendAll(sock, relativePath.data(), relativePath.size())) {
+        return false;
+    }
+    return sendAll(sock, sha256Hex.data(), sha256Hex.size());
 }
 
-bool recvFileHeader(SOCKET sock, std::string& fileName, std::uint64_t& fileSize) {
+RecvStatus recvFileHeader(SOCKET sock, std::string& relativePath,
+                          std::uint64_t& fileSize, std::string& sha256Hex) {
     std::uint8_t meta[12]{};
-    if (!recvAll(sock, reinterpret_cast<char*>(meta), sizeof(meta))) {
-        return false;
+    RecvStatus status = recvAll(sock, reinterpret_cast<char*>(meta), sizeof(meta));
+    if (status != RecvStatus::Ok) {
+        return status;
     }
 
-    std::uint32_t nameLen = readUint32BE(meta);
+    std::uint32_t pathLen = readUint32BE(meta);
     fileSize = readUint64BE(meta + 4);
 
-    if (nameLen == 0 || nameLen > 4096) {
-        std::cerr << "Received invalid file name length: " << nameLen << '\n';
+    if (pathLen == 0 || pathLen > 4096) {
+        std::cerr << "Received invalid path length: " << pathLen << '\n';
+        return RecvStatus::Error;
+    }
+
+    std::string rawPath(pathLen, '\0');
+    status = recvAll(sock, &rawPath[0], pathLen);
+    if (status != RecvStatus::Ok) {
+        return status;
+    }
+
+    sha256Hex.assign(kSha256HexLen, '\0');
+    status = recvAll(sock, &sha256Hex[0], kSha256HexLen);
+    if (status != RecvStatus::Ok) {
+        return status;
+    }
+
+    relativePath = sanitizeRelativePath(rawPath);
+    if (relativePath.empty()) {
+        std::cerr << "Received unsafe or empty relative path.\n";
+        return RecvStatus::Error;
+    }
+
+    return RecvStatus::Ok;
+}
+
+bool getLargeFileSize(const std::string& path, std::uint64_t& sizeOut) {
+    HandleGuard file(CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                 nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!file.valid()) {
+        std::cerr << "Failed to open file: " << path << '\n';
         return false;
     }
 
-    std::string rawName(nameLen, '\0');
-    if (!recvAll(sock, &rawName[0], nameLen)) {
+    LARGE_INTEGER fileSize{};
+    if (GetFileSizeEx(file.get(), &fileSize) == 0 || fileSize.QuadPart < 0) {
+        std::cerr << "Failed to get file size: " << path << '\n';
         return false;
     }
 
-    fileName = sanitizeFileName(rawName);
-    if (fileName.empty()) {
-        std::cerr << "Received unsafe or empty file name.\n";
-        return false;
-    }
-
+    sizeOut = static_cast<std::uint64_t>(fileSize.QuadPart);
     return true;
 }
 
-std::string extractFileName(const std::string& path) {
+bool isDirectory(const std::string& path) {
+    DWORD attrs = GetFileAttributesA(path.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+bool collectFiles(const std::string& inputPath, std::vector<FileEntry>& outEntries) {
+    std::string clean = trimTrailingSlashes(inputPath);
+    DWORD attrs = GetFileAttributesA(clean.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        std::cerr << "Path does not exist: " << inputPath << '\n';
+        return false;
+    }
+
+    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        std::string folderName = extractBaseName(clean);
+        if (folderName.empty()) {
+            folderName = "folder";
+        }
+        return collectDirectoryRecursive(clean, folderName, outEntries);
+    }
+
+    std::uint64_t size = 0;
+    if (!getLargeFileSize(clean, size)) {
+        return false;
+    }
+
+    std::string baseName = extractBaseName(clean);
+    if (baseName.empty()) {
+        std::cerr << "Invalid file path: " << inputPath << '\n';
+        return false;
+    }
+
+    outEntries.push_back(FileEntry{clean, baseName, size});
+    return true;
+}
+
+bool ensureDirectoryExists(const std::string& dirPath) {
+    if (dirPath.empty() || dirPath == ".") {
+        return true;
+    }
+
+    std::string current;
+    for (std::size_t i = 0; i < dirPath.size(); ++i) {
+        char ch = dirPath[i];
+        current.push_back(ch);
+        if (ch == '\\' || ch == '/' || i + 1 == dirPath.size()) {
+            if (current.size() == 2 && current[1] == ':') {
+                continue;
+            }
+            if (current.size() == 3 && current[1] == ':' && (current[2] == '\\' || current[2] == '/')) {
+                continue;
+            }
+            DWORD attrs = GetFileAttributesA(current.c_str());
+            if (attrs == INVALID_FILE_ATTRIBUTES) {
+                if (CreateDirectoryA(current.c_str(), nullptr) == 0) {
+                    DWORD err = GetLastError();
+                    if (err != ERROR_ALREADY_EXISTS) {
+                        std::cerr << "Failed to create directory: " << current << '\n';
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+std::string sanitizeRelativePath(const std::string& rawPath) {
+    std::string result;
+    std::string segment;
+
+    auto flushSegment = [&]() -> bool {
+        if (segment.empty() || segment == "." || segment == "..") {
+            return false;
+        }
+        for (char& ch : segment) {
+            if (ch == ':' || ch == '*' || ch == '?' || ch == '"' ||
+                ch == '<' || ch == '>' || ch == '|') {
+                ch = '_';
+            }
+        }
+        if (!result.empty()) {
+            result.push_back('/');
+        }
+        result += segment;
+        segment.clear();
+        return true;
+    };
+
+    for (char ch : rawPath) {
+        if (ch == '/' || ch == '\\') {
+            if (!segment.empty()) {
+                if (!flushSegment()) {
+                    return "";
+                }
+            } else if (result.empty()) {
+                return "";
+            }
+        } else {
+            segment.push_back(ch);
+        }
+    }
+
+    if (!segment.empty()) {
+        if (!flushSegment()) {
+            return "";
+        }
+    }
+
+    return result;
+}
+
+std::string joinWindowsPath(const std::string& base, const std::string& rel) {
+    std::string normalized = rel;
+    std::replace(normalized.begin(), normalized.end(), '/', '\\');
+    if (base.empty() || base == ".") {
+        return normalized;
+    }
+    if (base.back() == '\\' || base.back() == '/') {
+        return base + normalized;
+    }
+    return base + "\\" + normalized;
+}
+
+std::string extractBaseName(const std::string& path) {
     std::size_t pos = path.find_last_of("/\\");
     if (pos == std::string::npos) {
         return path;
     }
     return path.substr(pos + 1);
-}
-
-std::string sanitizeFileName(const std::string& name) {
-    std::string base = extractFileName(name);
-    if (base.empty() || base == "." || base == "..") {
-        return "";
-    }
-    for (char& ch : base) {
-        if (ch == ':' || ch == '*' || ch == '?' || ch == '"' ||
-            ch == '<' || ch == '>' || ch == '|') {
-            ch = '_';
-        }
-    }
-    return base;
 }
 
 std::string formatBytes(std::uint64_t bytes) {
