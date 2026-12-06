@@ -39,3 +39,12 @@ Examples:
 ```
 
 Every file is streamed in 64 KB chunks (supporting large files > 4 GB) and verified on arrival with SHA-256.
+
+## Tests
+
+Build and run the unit and loopback protocol tests:
+
+```powershell
+g++ -std=c++17 -Wall -Wextra tests/test_main.cpp src/common.cpp src/sha256.cpp -o tests.exe -lws2_32
+.\tests.exe
+```
