@@ -11,32 +11,32 @@ A lightweight C++17 command-line tool for transferring files and folders between
 ## Build
 
 ```powershell
-g++ -std=c++17 -Wall -Wextra src/server.cpp src/common.cpp src/sha256.cpp -o server.exe -lws2_32
-g++ -std=c++17 -Wall -Wextra src/client.cpp src/common.cpp src/sha256.cpp -o client.exe -lws2_32
+g++ -std=c++17 -Wall -Wextra src/server.cpp src/common.cpp src/sha256.cpp src/discovery.cpp -o server.exe -lws2_32
+g++ -std=c++17 -Wall -Wextra src/client.cpp src/common.cpp src/sha256.cpp src/discovery.cpp -o client.exe -lws2_32
 ```
 
 ## Usage
 
-1. On the receiving laptop, start the server (optionally pass an output folder and `-p <port>`):
+1. On the receiving laptop, start the server (it prints a 4-digit pairing code and listens for UDP discovery on port `5001`):
 
 ```powershell
 .\server.exe received
 ```
 
-2. Find the receiver's local WiFi IPv4 address with `ipconfig` (or use `127.0.0.1` when testing on the same machine).
-
-3. On the sending laptop, send one or more files or folders:
+2. On the sending laptop, list nearby laptops or discover and pick one interactively:
 
 ```powershell
-.\client.exe <server_ip> [-p <port>] <file_or_folder>...
+.\client.exe --list
+.\client.exe --discover .\my_folder
 ```
 
-Examples:
+Or connect directly by IP:
 
 ```powershell
 .\client.exe 192.168.1.42 photo.png notes.txt
-.\client.exe 192.168.1.42 .\my_folder
 ```
+
+3. Enter the 4-digit pairing code on the sender, then confirm `[y/N]` on the receiver to start the transfer.
 
 Every file is streamed in 64 KB chunks (supporting large files > 4 GB) and verified on arrival with SHA-256.
 
@@ -45,6 +45,6 @@ Every file is streamed in 64 KB chunks (supporting large files > 4 GB) and verif
 Build and run the unit and loopback protocol tests:
 
 ```powershell
-g++ -std=c++17 -Wall -Wextra tests/test_main.cpp src/common.cpp src/sha256.cpp -o tests.exe -lws2_32
+g++ -std=c++17 -Wall -Wextra tests/test_main.cpp src/common.cpp src/sha256.cpp src/discovery.cpp -o tests.exe -lws2_32
 .\tests.exe
 ```

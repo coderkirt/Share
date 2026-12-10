@@ -1,4 +1,5 @@
 #include "../src/common.hpp"
+#include "../src/discovery.hpp"
 #include "../src/sha256.hpp"
 
 #include <windows.h>
@@ -200,6 +201,20 @@ void testLoopbackProtocol() {
     check(serverArgs.payload == payload, "loopback payload");
 }
 
+void testDiscoveryParsing() {
+    std::string reply = formatDiscoveryReply("MY-LAPTOP", 5000);
+    check(reply == "WIFISHARE_HERE|MY-LAPTOP|5000", "formatDiscoveryReply");
+
+    std::string host;
+    unsigned short port = 0;
+    check(parseDiscoveryReply(reply, host, port), "parseDiscoveryReply valid");
+    check(host == "MY-LAPTOP", "parseDiscoveryReply host");
+    check(port == 5000, "parseDiscoveryReply port");
+
+    check(!parseDiscoveryReply("OTHER|MY-LAPTOP|5000", host, port), "parseDiscoveryReply bad prefix");
+    check(!parseDiscoveryReply("WIFISHARE_HERE|MY-LAPTOP|99999", host, port), "parseDiscoveryReply bad port");
+}
+
 }
 
 int main() {
@@ -208,6 +223,7 @@ int main() {
     testFormatBytes();
     testDirectoryAndFileCollection();
     testLoopbackProtocol();
+    testDiscoveryParsing();
 
     std::cout << "Tests passed: " << gPassed << ", failed: " << gFailed << '\n';
     return (gFailed == 0) ? 0 : 1;
