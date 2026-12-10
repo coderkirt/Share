@@ -1,5 +1,7 @@
 #include "../src/common.hpp"
+#include "../src/config.hpp"
 #include "../src/discovery.hpp"
+#include "../src/logger.hpp"
 #include "../src/sha256.hpp"
 
 #include <windows.h>
@@ -215,6 +217,39 @@ void testDiscoveryParsing() {
     check(!parseDiscoveryReply("WIFISHARE_HERE|MY-LAPTOP|99999", host, port), "parseDiscoveryReply bad port");
 }
 
+void testConfigAndLogger() {
+    const std::string confPath = "test_tmp.conf";
+    writeTextFile(confPath,
+                  "# sample config\n"
+                  "port = 5555\n"
+                  "discovery_port = 5556\n"
+                  "output_dir = inbox\n"
+                  "log_file = test_tmp.log\n"
+                  "auto_accept = true\n");
+
+    AppConfig cfg;
+    check(loadConfigFile(confPath, cfg), "loadConfigFile");
+    check(cfg.port == 5555, "config port");
+    check(cfg.discoveryPort == 5556, "config discoveryPort");
+    check(cfg.outputDir == "inbox", "config outputDir");
+    check(cfg.logFile == "test_tmp.log", "config logFile");
+    check(cfg.autoAccept, "config autoAccept");
+
+    {
+        Logger logger("test_tmp.log");
+        logger.info("hello log");
+    }
+
+    std::ifstream logIn("test_tmp.log");
+    std::string line;
+    std::getline(logIn, line);
+    logIn.close();
+    check(line.find("[INFO] hello log") != std::string::npos, "logger wrote info line");
+
+    DeleteFileA(confPath.c_str());
+    DeleteFileA("test_tmp.log");
+}
+
 }
 
 int main() {
@@ -224,6 +259,7 @@ int main() {
     testDirectoryAndFileCollection();
     testLoopbackProtocol();
     testDiscoveryParsing();
+    testConfigAndLogger();
 
     std::cout << "Tests passed: " << gPassed << ", failed: " << gFailed << '\n';
     return (gFailed == 0) ? 0 : 1;
