@@ -1,5 +1,7 @@
 #include "common.hpp"
+#include "config.hpp"
 #include "discovery.hpp"
+#include "logger.hpp"
 #include "sha256.hpp"
 
 #include <algorithm>
@@ -39,15 +41,26 @@ bool connectToServer(SOCKET sock, const std::string& ip, unsigned short port) {
     return true;
 }
 
-bool sendFileInChunks(SOCKET sock, const FileEntry& entry, const std::string& label) {
+bool sendFileFromOffset(SOCKET sock,
+                        const FileEntry& entry,
+                        std::uint64_t offset,
+                        const std::string& label) {
     std::ifstream file(entry.fullPath, std::ios::binary);
     if (!file) {
         std::cerr << "Failed to open file for reading: " << entry.fullPath << '\n';
         return false;
     }
 
+    if (offset > 0) {
+        file.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+        if (!file) {
+            std::cerr << "Failed to seek file to offset " << offset << '\n';
+            return false;
+        }
+    }
+
     std::vector<char> buffer(kChunkSize);
-    std::uint64_t totalSent = 0;
+    std::uint64_t totalSent = offset;
     int lastPercent = -1;
 
     if (entry.size == 0) {
@@ -97,6 +110,27 @@ bool parsePort(const std::string& text, unsigned short& portOut) {
     }
 }
 
+bool parseResumeResponse(const std::string& response, bool& skipOut, std::uint64_t& offsetOut) {
+    if (response == "SKIP") {
+        skipOut = true;
+        offsetOut = 0;
+        return true;
+    }
+
+    const std::string prefix = "RESUME|";
+    if (response.compare(0, prefix.size(), prefix) == 0) {
+        try {
+            offsetOut = std::stoull(response.substr(prefix.size()));
+            skipOut = false;
+            return true;
+        } catch (const std::exception&) {
+            return false;
+        }
+    }
+
+    return false;
+}
+
 void printDevices(const std::vector<DiscoveredDevice>& devices) {
     if (devices.empty()) {
         std::cout << "No nearby laptops found.\n";
@@ -142,9 +176,9 @@ bool pickDevice(const std::vector<DiscoveredDevice>& devices, DiscoveredDevice& 
 
 void printUsage(const char* progName) {
     std::cerr << "Usage:\n"
-              << "  " << progName << " --list\n"
-              << "  " << progName << " --discover [--code <code>] <file_or_folder>...\n"
-              << "  " << progName << " <server_ip> [-p <port>] [--code <code>] <file_or_folder>...\n";
+              << "  " << progName << " --list [--config <file>]\n"
+              << "  " << progName << " --discover [--code <code>] [--config <file>] <file_or_folder>...\n"
+              << "  " << progName << " <server_ip> [-p <port>] [--code <code>] [--config <file>] <file_or_folder>...\n";
 }
 
 }
@@ -155,10 +189,21 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    std::string configPath = "wifi-share.conf";
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--config" && i + 1 < argc) {
+            configPath = argv[i + 1];
+            break;
+        }
+    }
+
+    AppConfig config;
+    loadConfigFile(configPath, config);
+
     bool listOnly = false;
     bool useDiscover = false;
     std::string serverIp;
-    unsigned short port = kDefaultPort;
+    unsigned short port = config.port;
     std::string pairingCode;
     std::vector<std::string> inputPaths;
 
@@ -168,6 +213,12 @@ int main(int argc, char* argv[]) {
             listOnly = true;
         } else if (arg == "--discover" || arg == "-d") {
             useDiscover = true;
+        } else if (arg == "--config") {
+            if (i + 1 >= argc) {
+                std::cerr << "Missing value for --config\n";
+                return 1;
+            }
+            ++i;
         } else if (arg == "-p" || arg == "--port") {
             if (i + 1 >= argc || !parsePort(argv[++i], port)) {
                 return 1;
@@ -185,12 +236,14 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    Logger logger(config.logFile);
+
     try {
         WsaGuard wsa;
 
         if (listOnly) {
             std::cout << "Scanning local network...\n";
-            std::vector<DiscoveredDevice> devices = discoverDevices();
+            std::vector<DiscoveredDevice> devices = discoverDevices(config.discoveryPort);
             printDevices(devices);
             return 0;
         }
@@ -202,7 +255,7 @@ int main(int argc, char* argv[]) {
 
         if (useDiscover) {
             std::cout << "Scanning local network...\n";
-            std::vector<DiscoveredDevice> devices = discoverDevices();
+            std::vector<DiscoveredDevice> devices = discoverDevices(config.discoveryPort);
             DiscoveredDevice chosen{};
             if (!pickDevice(devices, chosen)) {
                 return 1;
@@ -240,10 +293,12 @@ int main(int argc, char* argv[]) {
         }
 
         if (!connectToServer(sock.get(), serverIp, port)) {
+            logger.error("Failed to connect to " + serverIp + ":" + std::to_string(port));
             return 1;
         }
 
         std::cout << "Connected to " << serverIp << ":" << port << '\n';
+        logger.info("Connected to " + serverIp + ":" + std::to_string(port));
 
         if (!sendFramedString(sock.get(), pairingCode)) {
             return 1;
@@ -255,14 +310,14 @@ int main(int argc, char* argv[]) {
 
         std::cout << "Waiting for receiver approval...\n";
         std::string response;
-        RecvStatus respStatus = recvFramedString(sock.get(), response);
-        if (respStatus != RecvStatus::Ok) {
+        if (recvFramedString(sock.get(), response) != RecvStatus::Ok) {
             std::cerr << "Did not receive approval response from server.\n";
             return 1;
         }
 
         if (response != "ACCEPT") {
             std::cerr << "Transfer rejected: " << response << '\n';
+            logger.error("Transfer rejected: " + response);
             return 1;
         }
 
@@ -283,9 +338,36 @@ int main(int argc, char* argv[]) {
                 return 1;
             }
 
-            if (!sendFileInChunks(sock.get(), entry, "Sending")) {
+            std::string resumeMsg;
+            if (recvFramedString(sock.get(), resumeMsg, 128) != RecvStatus::Ok) {
+                std::cerr << "Did not receive resume status from server.\n";
                 return 1;
             }
+
+            bool skipFile = false;
+            std::uint64_t offset = 0;
+            if (!parseResumeResponse(resumeMsg, skipFile, offset) || offset > entry.size) {
+                std::cerr << "Invalid resume response: " << resumeMsg << '\n';
+                return 1;
+            }
+
+            if (skipFile) {
+                std::cout << "Already exists on receiver (verified), skipping.\n";
+                logger.info("Skipped existing file: " + entry.relativePath);
+                continue;
+            }
+
+            if (offset > 0) {
+                std::cout << "Resuming from " << formatBytes(offset) << "...\n";
+                logger.info("Resuming " + entry.relativePath + " at offset " + std::to_string(offset));
+            }
+
+            if (!sendFileFromOffset(sock.get(), entry, offset, "Sending")) {
+                logger.error("Failed sending " + entry.relativePath);
+                return 1;
+            }
+
+            logger.info("Sent " + entry.relativePath + " (" + std::to_string(entry.size) + " bytes)");
         }
 
         if (shutdown(sock.get(), SD_SEND) == SOCKET_ERROR) {
@@ -297,8 +379,10 @@ int main(int argc, char* argv[]) {
         }
 
         std::cout << "All " << files.size() << " file(s) sent.\n";
+        logger.info("Batch complete (" + std::to_string(files.size()) + " files)");
     } catch (const std::exception& ex) {
         std::cerr << ex.what() << '\n';
+        logger.error(ex.what());
         return 1;
     }
 

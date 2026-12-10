@@ -1,5 +1,7 @@
 #include "common.hpp"
+#include "config.hpp"
 #include "discovery.hpp"
+#include "logger.hpp"
 #include "sha256.hpp"
 
 #include <windows.h>
@@ -70,25 +72,55 @@ std::string parentDirectory(const std::string& filePath) {
     return filePath.substr(0, pos);
 }
 
-bool receiveFileInChunks(SOCKET clientSock,
-                         const std::string& outputPath,
-                         std::uint64_t fileSize,
-                         const std::string& expectedSha256) {
+bool receiveFileWithResume(SOCKET clientSock,
+                           const std::string& outputPath,
+                           std::uint64_t fileSize,
+                           const std::string& expectedSha256,
+                           Logger& logger) {
     std::string dir = parentDirectory(outputPath);
     if (!ensureDirectoryExists(dir)) {
         return false;
     }
 
+    std::uint64_t existingSize = 0;
+    if (getLargeFileSize(outputPath, existingSize) && existingSize == fileSize) {
+        std::string existingSha;
+        if (computeFileSha256(outputPath, existingSha) && existingSha == expectedSha256) {
+            if (!sendFramedString(clientSock, "SKIP")) {
+                return false;
+            }
+            std::cout << "Already exists (verified), skipping.\n";
+            logger.info("Skipped existing verified file: " + outputPath);
+            return true;
+        }
+    }
+
+    const std::string partPath = outputPath + ".part";
+    std::uint64_t startOffset = 0;
+    std::uint64_t partSize = 0;
+    if (getLargeFileSize(partPath, partSize) && partSize > 0 && partSize < fileSize) {
+        startOffset = partSize;
+    }
+
+    if (!sendFramedString(clientSock, "RESUME|" + std::to_string(startOffset))) {
+        return false;
+    }
+
+    if (startOffset > 0) {
+        std::cout << "Resuming from " << formatBytes(startOffset) << "...\n";
+        logger.info("Resuming " + outputPath + " from offset " + std::to_string(startOffset));
+    }
+
     {
-        std::ofstream outFile(outputPath, std::ios::binary | std::ios::trunc);
+        std::ios::openmode mode = std::ios::binary | (startOffset > 0 ? std::ios::app : std::ios::trunc);
+        std::ofstream outFile(partPath, mode);
         if (!outFile) {
-            std::cerr << "Failed to open output file: " << outputPath << '\n';
+            std::cerr << "Failed to open partial file: " << partPath << '\n';
             return false;
         }
 
-        Sha256 hasher;
         std::vector<char> buffer(kChunkSize);
-        std::uint64_t totalReceived = 0;
+        std::uint64_t totalReceived = startOffset;
         int lastPercent = -1;
 
         if (fileSize == 0) {
@@ -103,49 +135,52 @@ bool receiveFileInChunks(SOCKET clientSock,
                 int err = WSAGetLastError();
                 std::cerr << '\n';
                 if (isDisconnectError(err)) {
-                    std::cerr << "Client disconnected mid-transfer. Removing incomplete file.\n";
+                    std::cerr << "Client disconnected mid-transfer. Kept partial file for resume.\n";
+                    logger.error("Disconnect mid-transfer for " + outputPath + " at " + std::to_string(totalReceived));
                 } else {
                     printWsaError("recv()", err);
                 }
-                outFile.close();
-                DeleteFileA(outputPath.c_str());
                 return false;
             }
             if (bytesRead == 0) {
-                std::cerr << "\nClient disconnected mid-transfer. Removing incomplete file.\n";
-                outFile.close();
-                DeleteFileA(outputPath.c_str());
+                std::cerr << "\nClient disconnected mid-transfer. Kept partial file for resume.\n";
+                logger.error("EOF mid-transfer for " + outputPath + " at " + std::to_string(totalReceived));
                 return false;
             }
 
             outFile.write(buffer.data(), bytesRead);
             if (!outFile) {
-                std::cerr << "\nFailed to write to output file: " << outputPath << '\n';
-                outFile.close();
-                DeleteFileA(outputPath.c_str());
+                std::cerr << "\nFailed to write to partial file: " << partPath << '\n';
                 return false;
             }
 
-            hasher.update(reinterpret_cast<const std::uint8_t*>(buffer.data()),
-                          static_cast<std::size_t>(bytesRead));
             totalReceived += static_cast<std::uint64_t>(bytesRead);
-
             int percent = static_cast<int>((totalReceived * 100) / fileSize);
             if (percent != lastPercent || totalReceived == fileSize) {
                 printProgressBar(totalReceived, fileSize, "Receiving");
                 lastPercent = percent;
             }
         }
+    }
 
-        std::string actualSha256 = hasher.finalHex();
-        if (actualSha256 != expectedSha256) {
-            std::cerr << "SHA-256 mismatch for " << outputPath << " (expected "
-                      << expectedSha256 << ", got " << actualSha256
-                      << "). Removing corrupted file.\n";
-            outFile.close();
-            DeleteFileA(outputPath.c_str());
-            return false;
-        }
+    std::string actualSha256;
+    if (!computeFileSha256(partPath, actualSha256)) {
+        std::cerr << "Failed to hash completed file: " << partPath << '\n';
+        return false;
+    }
+
+    if (actualSha256 != expectedSha256) {
+        std::cerr << "SHA-256 mismatch for " << outputPath << " (expected "
+                  << expectedSha256 << ", got " << actualSha256
+                  << "). Removing corrupted partial file.\n";
+        logger.error("SHA-256 mismatch for " + outputPath);
+        DeleteFileA(partPath.c_str());
+        return false;
+    }
+
+    if (MoveFileExA(partPath.c_str(), outputPath.c_str(), MOVEFILE_REPLACE_EXISTING) == 0) {
+        std::cerr << "Failed to finalize file: " << outputPath << '\n';
+        return false;
     }
 
     return true;
@@ -185,14 +220,31 @@ bool promptAcceptTransfer(const std::string& clientIp, std::uint32_t fileCount) 
 }
 
 int main(int argc, char* argv[]) {
-    std::string outputDir = ".";
-    unsigned short port = kDefaultPort;
+    std::string configPath = "wifi-share.conf";
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--config" && i + 1 < argc) {
+            configPath = argv[i + 1];
+            break;
+        }
+    }
+
+    AppConfig config;
+    loadConfigFile(configPath, config);
+
+    std::string outputDir = config.outputDir;
+    unsigned short port = config.port;
     std::string pairingCode;
-    bool autoAccept = false;
+    bool autoAccept = config.autoAccept;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
-        if (arg == "-p" || arg == "--port") {
+        if (arg == "--config") {
+            if (i + 1 >= argc) {
+                std::cerr << "Missing value for --config\n";
+                return 1;
+            }
+            ++i;
+        } else if (arg == "-p" || arg == "--port") {
             if (i + 1 >= argc || !parsePort(argv[++i], port)) {
                 return 1;
             }
@@ -217,6 +269,8 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    Logger logger(config.logFile);
+
     try {
         WsaGuard wsa;
 
@@ -225,15 +279,17 @@ int main(int argc, char* argv[]) {
             return 1;
         }
 
-        DiscoveryResponder responder(port);
+        DiscoveryResponder responder(port, config.discoveryPort);
         if (!responder.start()) {
             std::cerr << "Warning: UDP discovery responder failed to start.\n";
+            logger.error("UDP discovery responder failed to start");
         }
 
         std::cout << "Device name: " << getLocalHostName() << '\n';
         std::cout << "Listening on TCP port " << port
-                  << " (UDP discovery port " << kDiscoveryPort << ")...\n";
+                  << " (UDP discovery port " << config.discoveryPort << ")...\n";
         std::cout << "Pairing code: " << pairingCode << '\n';
+        logger.info("Server listening on TCP " + std::to_string(port) + ", outputDir=" + outputDir);
 
         std::string clientIp;
         SocketGuard clientSock = acceptClient(listenSock.get(), clientIp);
@@ -242,6 +298,7 @@ int main(int argc, char* argv[]) {
         }
 
         std::cout << "Client connected from " << clientIp << '\n';
+        logger.info("Client connected from " + clientIp);
 
         std::string receivedCode;
         if (recvFramedString(clientSock.get(), receivedCode, 64) != RecvStatus::Ok) {
@@ -260,12 +317,14 @@ int main(int argc, char* argv[]) {
 
         if (receivedCode != pairingCode) {
             std::cerr << "Rejected " << clientIp << ": invalid pairing code.\n";
+            logger.error("Rejected " + clientIp + ": invalid pairing code");
             sendFramedString(clientSock.get(), "REJECT|Invalid pairing code");
             return 1;
         }
 
         if (!autoAccept && !promptAcceptTransfer(clientIp, fileCount)) {
             std::cout << "Transfer declined.\n";
+            logger.info("Transfer from " + clientIp + " declined by user");
             sendFramedString(clientSock.get(), "REJECT|Declined by receiver");
             return 0;
         }
@@ -275,6 +334,7 @@ int main(int argc, char* argv[]) {
         }
 
         std::cout << "Incoming batch: " << fileCount << " file(s)\n";
+        logger.info("Accepted batch of " + std::to_string(fileCount) + " file(s) from " + clientIp);
 
         for (std::uint32_t i = 0; i < fileCount; ++i) {
             std::string relPath;
@@ -293,16 +353,19 @@ int main(int argc, char* argv[]) {
             std::cout << "[" << (i + 1) << "/" << fileCount << "] "
                       << relPath << " (" << formatBytes(fileSize) << ")\n";
 
-            if (!receiveFileInChunks(clientSock.get(), outputPath, fileSize, expectedSha256)) {
+            if (!receiveFileWithResume(clientSock.get(), outputPath, fileSize, expectedSha256, logger)) {
                 return 1;
             }
 
             std::cout << "Saved and verified (SHA-256: " << expectedSha256.substr(0, 12) << "...)\n";
+            logger.info("Saved and verified " + outputPath);
         }
 
         std::cout << "Batch complete.\n";
+        logger.info("Batch complete from " + clientIp);
     } catch (const std::exception& ex) {
         std::cerr << ex.what() << '\n';
+        logger.error(ex.what());
         return 1;
     }
 

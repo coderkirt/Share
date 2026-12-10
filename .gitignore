@@ -1,6 +1,8 @@
 *.exe
 *.o
 *.obj
+*.log
+*.part
 .vscode/
 received_*
 test.txt
