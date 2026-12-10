@@ -1,4 +1,5 @@
 #include "common.hpp"
+#include "discovery.hpp"
 #include "sha256.hpp"
 
 #include <algorithm>
@@ -96,52 +97,142 @@ bool parsePort(const std::string& text, unsigned short& portOut) {
     }
 }
 
+void printDevices(const std::vector<DiscoveredDevice>& devices) {
+    if (devices.empty()) {
+        std::cout << "No nearby laptops found.\n";
+        return;
+    }
+
+    std::cout << "Nearby laptops:\n";
+    for (std::size_t i = 0; i < devices.size(); ++i) {
+        std::cout << "  " << (i + 1) << ". " << devices[i].hostName
+                  << " (" << devices[i].ip << ":" << devices[i].tcpPort << ")\n";
+    }
+}
+
+bool pickDevice(const std::vector<DiscoveredDevice>& devices, DiscoveredDevice& chosen) {
+    printDevices(devices);
+    if (devices.empty()) {
+        return false;
+    }
+
+    std::cout << "Select device number (or 0 to cancel): ";
+    std::string input;
+    if (!std::getline(std::cin, input)) {
+        return false;
+    }
+
+    try {
+        int index = std::stoi(input);
+        if (index == 0) {
+            std::cout << "Cancelled.\n";
+            return false;
+        }
+        if (index < 1 || static_cast<std::size_t>(index) > devices.size()) {
+            std::cerr << "Invalid selection.\n";
+            return false;
+        }
+        chosen = devices[static_cast<std::size_t>(index - 1)];
+        return true;
+    } catch (const std::exception&) {
+        std::cerr << "Invalid number.\n";
+        return false;
+    }
+}
+
 void printUsage(const char* progName) {
-    std::cerr << "Usage: " << progName << " <server_ip> [-p <port>] <file_or_folder>...\n";
+    std::cerr << "Usage:\n"
+              << "  " << progName << " --list\n"
+              << "  " << progName << " --discover [--code <code>] <file_or_folder>...\n"
+              << "  " << progName << " <server_ip> [-p <port>] [--code <code>] <file_or_folder>...\n";
 }
 
 }
 
 int main(int argc, char* argv[]) {
-    if (argc < 3) {
+    if (argc < 2) {
         printUsage(argv[0]);
         return 1;
     }
 
-    std::string serverIp = argv[1];
+    bool listOnly = false;
+    bool useDiscover = false;
+    std::string serverIp;
     unsigned short port = kDefaultPort;
+    std::string pairingCode;
     std::vector<std::string> inputPaths;
 
-    for (int i = 2; i < argc; ++i) {
+    for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
-        if (arg == "-p" || arg == "--port") {
+        if (arg == "--list" || arg == "-l") {
+            listOnly = true;
+        } else if (arg == "--discover" || arg == "-d") {
+            useDiscover = true;
+        } else if (arg == "-p" || arg == "--port") {
             if (i + 1 >= argc || !parsePort(argv[++i], port)) {
                 return 1;
             }
+        } else if (arg == "--code" || arg == "-c") {
+            if (i + 1 >= argc) {
+                std::cerr << "Missing value for " << arg << '\n';
+                return 1;
+            }
+            pairingCode = argv[++i];
+        } else if (!useDiscover && serverIp.empty() && !listOnly) {
+            serverIp = arg;
         } else {
             inputPaths.push_back(arg);
         }
     }
 
-    if (inputPaths.empty()) {
-        printUsage(argv[0]);
-        return 1;
-    }
-
-    std::vector<FileEntry> files;
-    for (const std::string& path : inputPaths) {
-        if (!collectFiles(path, files)) {
-            return 1;
-        }
-    }
-
-    if (files.empty()) {
-        std::cout << "No files found to send.\n";
-        return 0;
-    }
-
     try {
         WsaGuard wsa;
+
+        if (listOnly) {
+            std::cout << "Scanning local network...\n";
+            std::vector<DiscoveredDevice> devices = discoverDevices();
+            printDevices(devices);
+            return 0;
+        }
+
+        if (inputPaths.empty()) {
+            printUsage(argv[0]);
+            return 1;
+        }
+
+        if (useDiscover) {
+            std::cout << "Scanning local network...\n";
+            std::vector<DiscoveredDevice> devices = discoverDevices();
+            DiscoveredDevice chosen{};
+            if (!pickDevice(devices, chosen)) {
+                return 1;
+            }
+            serverIp = chosen.ip;
+            port = chosen.tcpPort;
+        } else if (serverIp.empty()) {
+            printUsage(argv[0]);
+            return 1;
+        }
+
+        std::vector<FileEntry> files;
+        for (const std::string& path : inputPaths) {
+            if (!collectFiles(path, files)) {
+                return 1;
+            }
+        }
+
+        if (files.empty()) {
+            std::cout << "No files found to send.\n";
+            return 0;
+        }
+
+        if (pairingCode.empty()) {
+            std::cout << "Enter pairing code shown on receiver: ";
+            if (!std::getline(std::cin, pairingCode) || pairingCode.empty()) {
+                std::cerr << "Pairing code is required.\n";
+                return 1;
+            }
+        }
 
         SocketGuard sock = createTcpSocket();
         if (!sock.valid()) {
@@ -153,11 +244,29 @@ int main(int argc, char* argv[]) {
         }
 
         std::cout << "Connected to " << serverIp << ":" << port << '\n';
-        std::cout << "Preparing " << files.size() << " file(s)...\n";
+
+        if (!sendFramedString(sock.get(), pairingCode)) {
+            return 1;
+        }
 
         if (!sendBatchHeader(sock.get(), static_cast<std::uint32_t>(files.size()))) {
             return 1;
         }
+
+        std::cout << "Waiting for receiver approval...\n";
+        std::string response;
+        RecvStatus respStatus = recvFramedString(sock.get(), response);
+        if (respStatus != RecvStatus::Ok) {
+            std::cerr << "Did not receive approval response from server.\n";
+            return 1;
+        }
+
+        if (response != "ACCEPT") {
+            std::cerr << "Transfer rejected: " << response << '\n';
+            return 1;
+        }
+
+        std::cout << "Approved. Preparing " << files.size() << " file(s)...\n";
 
         for (std::size_t i = 0; i < files.size(); ++i) {
             const FileEntry& entry = files[i];
