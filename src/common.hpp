@@ -58,6 +58,9 @@ bool isDisconnectError(int errorCode);
 bool sendAll(SOCKET sock, const char* data, std::size_t size);
 RecvStatus recvAll(SOCKET sock, char* data, std::size_t size);
 
+bool sendFramedString(SOCKET sock, const std::string& text);
+RecvStatus recvFramedString(SOCKET sock, std::string& textOut, std::size_t maxLen = 4096);
+
 bool sendBatchHeader(SOCKET sock, std::uint32_t fileCount);
 RecvStatus recvBatchHeader(SOCKET sock, std::uint32_t& fileCount);
 

@@ -1,6 +1,7 @@
 #include "common.hpp"
 
 #include <windows.h>
+#include <winerror.h>
 
 #include <algorithm>
 #include <iomanip>
@@ -238,6 +239,42 @@ RecvStatus recvAll(SOCKET sock, char* data, std::size_t size) {
         totalRead += static_cast<std::size_t>(bytesRead);
     }
     return RecvStatus::Ok;
+}
+
+bool sendFramedString(SOCKET sock, const std::string& text) {
+    if (text.size() > 65535) {
+        std::cerr << "Framed string too large.\n";
+        return false;
+    }
+    std::uint8_t lenBuf[4]{};
+    writeUint32BE(lenBuf, static_cast<std::uint32_t>(text.size()));
+    if (!sendAll(sock, reinterpret_cast<const char*>(lenBuf), sizeof(lenBuf))) {
+        return false;
+    }
+    if (text.empty()) {
+        return true;
+    }
+    return sendAll(sock, text.data(), text.size());
+}
+
+RecvStatus recvFramedString(SOCKET sock, std::string& textOut, std::size_t maxLen) {
+    std::uint8_t lenBuf[4]{};
+    RecvStatus status = recvAll(sock, reinterpret_cast<char*>(lenBuf), sizeof(lenBuf));
+    if (status != RecvStatus::Ok) {
+        return status;
+    }
+
+    std::uint32_t len = readUint32BE(lenBuf);
+    if (len > maxLen) {
+        std::cerr << "Received framed string exceeding limit: " << len << '\n';
+        return RecvStatus::Error;
+    }
+
+    textOut.assign(len, '\0');
+    if (len == 0) {
+        return RecvStatus::Ok;
+    }
+    return recvAll(sock, &textOut[0], len);
 }
 
 bool sendBatchHeader(SOCKET sock, std::uint32_t fileCount) {
