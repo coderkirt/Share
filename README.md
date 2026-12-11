@@ -1,6 +1,25 @@
 # wifi-share
 
-A lightweight C++17 command-line tool for transferring files and folders between Windows laptops over a local WiFi network using Winsock2.
+A fast, lightweight C++17 command-line tool for securely transferring files and folders between Windows laptops on the same WiFi network using Winsock2.
+
+## Features
+
+- **Zero-config LAN discovery**: Automatically find nearby laptops via UDP broadcast (`--list` / `--discover`).
+- **Pairing & approval**: 4-digit pairing code and interactive `[y/N]` receiver confirmation before any bytes are written.
+- **End-to-end encryption**: Ephemeral Diffie-Hellman key exchange + ChaCha20 stream encryption (`--no-encrypt` available for benchmarks).
+- **Integrity & resume**: Streaming SHA-256 verification on every file and automatic resume of interrupted transfers via `.part` files.
+- **Large files & folders**: 64-bit file size support (> 4 GB) and recursive folder transfers preserving relative paths.
+- **Live progress & logging**: Real-time progress bar with transfer speed (`MB/s`), `wifi-share.conf` support, and timestamped logs.
+
+## Demo
+
+![wifi-share demo](docs/demo.gif)
+
+*(Record a terminal session transferring a folder between two laptops and save it as `docs/demo.gif`.)*
+
+## Architecture
+
+See [docs/architecture.md](docs/architecture.md) for the component diagram, protocol sequence, and module breakdown.
 
 ## Requirements
 
@@ -11,19 +30,19 @@ A lightweight C++17 command-line tool for transferring files and folders between
 ## Build
 
 ```powershell
-g++ -std=c++17 -Wall -Wextra src/server.cpp src/common.cpp src/sha256.cpp src/discovery.cpp src/config.cpp src/logger.cpp -o server.exe -lws2_32
-g++ -std=c++17 -Wall -Wextra src/client.cpp src/common.cpp src/sha256.cpp src/discovery.cpp src/config.cpp src/logger.cpp -o client.exe -lws2_32
+g++ -std=c++17 -Wall -Wextra src/server.cpp src/common.cpp src/sha256.cpp src/discovery.cpp src/config.cpp src/logger.cpp src/crypto.cpp -o server.exe -lws2_32
+g++ -std=c++17 -Wall -Wextra src/client.cpp src/common.cpp src/sha256.cpp src/discovery.cpp src/config.cpp src/logger.cpp src/crypto.cpp -o client.exe -lws2_32
 ```
 
 ## Usage
 
-1. On the receiving laptop, start the server (it prints a 4-digit pairing code and listens for UDP discovery on port `5001`):
+1. On the **receiving** laptop, start the server:
 
 ```powershell
 .\server.exe received
 ```
 
-2. On the sending laptop, list nearby laptops or discover and pick one interactively:
+2. On the **sending** laptop, discover nearby devices and send files or folders:
 
 ```powershell
 .\client.exe --list
@@ -36,13 +55,11 @@ Or connect directly by IP:
 .\client.exe 192.168.1.42 photo.png notes.txt
 ```
 
-3. Enter the 4-digit pairing code on the sender, then confirm `[y/N]` on the receiver to start the transfer.
-
-Every file is streamed in 64 KB chunks (supporting large files > 4 GB), supports resuming interrupted transfers via `.part` files, and is verified on arrival with SHA-256.
+3. Enter the 4-digit pairing code shown on the receiver, then confirm `[y/N]` on the receiver.
 
 ## Configuration & Logging
 
-Create an optional `wifi-share.conf` file in the working directory (or pass `--config <path>`):
+Create an optional `wifi-share.conf` file (or pass `--config <path>`):
 
 ```ini
 port=5000
@@ -52,27 +69,44 @@ log_file=wifi-share.log
 auto_accept=false
 ```
 
-Command-line flags (`-p`, `--code`, `--auto-accept`) override config file values. Transfer events and errors are appended with timestamps to `wifi-share.log`.
+Command-line flags (`-p`, `--code`, `--auto-accept`, `--no-encrypt`) override config values. Events and errors are logged to `wifi-share.log`.
 
 ## Windows Firewall
 
 If another laptop on the same WiFi network cannot discover or connect to your server:
 
-1. Ensure your WiFi network profile on both laptops is set to **Private** (Settings > Network & internet > Wi-Fi > Properties).
-2. Allow TCP port `5000` (file transfer) and UDP port `5001` (device discovery) in an **Administrator PowerShell**:
+1. Set the WiFi network profile on both laptops to **Private**.
+2. Allow TCP port `5000` and UDP port `5001` in an **Administrator PowerShell**:
 
 ```powershell
 New-NetFirewallRule -DisplayName "wifi-share TCP" -Direction Inbound -Protocol TCP -LocalPort 5000 -Action Allow -Profile Private
 New-NetFirewallRule -DisplayName "wifi-share UDP Discovery" -Direction Inbound -Protocol UDP -LocalPort 5001 -Action Allow -Profile Private
 ```
 
-3. Or allow the executables directly when Windows Defender Firewall prompts on first run.
+## Tests & Benchmarks
 
-## Tests
-
-Build and run the unit and loopback protocol tests:
+Run the unit and loopback protocol test suite:
 
 ```powershell
-g++ -std=c++17 -Wall -Wextra tests/test_main.cpp src/common.cpp src/sha256.cpp src/discovery.cpp src/config.cpp src/logger.cpp -o tests.exe -lws2_32
+g++ -std=c++17 -Wall -Wextra tests/test_main.cpp src/common.cpp src/sha256.cpp src/discovery.cpp src/config.cpp src/logger.cpp src/crypto.cpp -o tests.exe -lws2_32
 .\tests.exe
 ```
+
+Run the 50 MB local benchmark against `Copy-Item`:
+
+```powershell
+.\benchmarks\benchmark.ps1
+```
+
+## Two-Laptop Final Verification Checklist
+
+1. Build `server.exe` on Laptop A and `client.exe` on Laptop B (or copy the compiled `.exe` files).
+2. Connect both laptops to the same WiFi network and ensure both profiles are set to **Private**.
+3. Run `.\server.exe received` on Laptop A and note the 4-digit pairing code.
+4. Run `.\client.exe --discover .\test_folder` on Laptop B, select Laptop A, and enter the pairing code.
+5. Confirm `y` on Laptop A, verify the progress bar, SHA-256 verification, and received folder contents.
+6. Test interrupted resume by pressing `Ctrl+C` mid-transfer on a large file, then re-running the same command.
+
+## License
+
+MIT — see [LICENSE](LICENSE). Contributions are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md).
