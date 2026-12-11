@@ -1,5 +1,6 @@
 #include "../src/common.hpp"
 #include "../src/config.hpp"
+#include "../src/crypto.hpp"
 #include "../src/discovery.hpp"
 #include "../src/logger.hpp"
 #include "../src/sha256.hpp"
@@ -250,6 +251,32 @@ void testConfigAndLogger() {
     DeleteFileA("test_tmp.log");
 }
 
+void testCrypto() {
+    std::uint64_t privA = 123456789ULL;
+    std::uint64_t privB = 987654321ULL;
+    std::uint64_t pubA = dhPublicKey(privA);
+    std::uint64_t pubB = dhPublicKey(privB);
+
+    std::uint64_t secretA = dhSharedSecret(pubB, privA);
+    std::uint64_t secretB = dhSharedSecret(pubA, privB);
+    check(secretA == secretB && secretA != 0, "DH shared secret matches");
+
+    std::string nonceHex = "000102030405060708090a0b";
+    auto key = deriveSessionKey(secretA, "4829", nonceHex);
+    auto nonce = deriveNonce(nonceHex);
+
+    const std::string original = "Secret wifi-share payload 1234567890!";
+    std::vector<std::uint8_t> data(original.begin(), original.end());
+
+    ChaCha20 enc(key, nonce);
+    enc.process(data.data(), data.size());
+    check(std::string(data.begin(), data.end()) != original, "ChaCha20 encrypts data");
+
+    ChaCha20 dec(key, nonce);
+    dec.process(data.data(), data.size());
+    check(std::string(data.begin(), data.end()) == original, "ChaCha20 decrypts back to original");
+}
+
 }
 
 int main() {
@@ -260,6 +287,7 @@ int main() {
     testLoopbackProtocol();
     testDiscoveryParsing();
     testConfigAndLogger();
+    testCrypto();
 
     std::cout << "Tests passed: " << gPassed << ", failed: " << gFailed << '\n';
     return (gFailed == 0) ? 0 : 1;

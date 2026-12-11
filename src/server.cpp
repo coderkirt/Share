@@ -1,5 +1,6 @@
 #include "common.hpp"
 #include "config.hpp"
+#include "crypto.hpp"
 #include "discovery.hpp"
 #include "logger.hpp"
 #include "sha256.hpp"
@@ -10,10 +11,13 @@
 #include <cctype>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace {
+
+const std::string kVersion = "1.0.0";
 
 SocketGuard createListenSocket(unsigned short port) {
     SOCKET raw = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -72,10 +76,23 @@ std::string parentDirectory(const std::string& filePath) {
     return filePath.substr(0, pos);
 }
 
+void advanceCipher(ChaCha20& cipher, std::uint64_t offset) {
+    std::uint64_t rem = offset % 64ULL;
+    if (rem > 0) {
+        std::vector<std::uint8_t> pad(static_cast<std::size_t>(rem), 0);
+        cipher.process(pad.data(), pad.size());
+    }
+}
+
 bool receiveFileWithResume(SOCKET clientSock,
                            const std::string& outputPath,
                            std::uint64_t fileSize,
                            const std::string& expectedSha256,
+                           bool encrypt,
+                           std::uint64_t sharedSecret,
+                           const std::string& pairingCode,
+                           const std::string& nonceHex,
+                           std::size_t fileIndex,
                            Logger& logger) {
     std::string dir = parentDirectory(outputPath);
     if (!ensureDirectoryExists(dir)) {
@@ -111,6 +128,14 @@ bool receiveFileWithResume(SOCKET clientSock,
         logger.info("Resuming " + outputPath + " from offset " + std::to_string(startOffset));
     }
 
+    std::unique_ptr<ChaCha20> fileCipher;
+    if (encrypt) {
+        auto key = deriveSessionKey(sharedSecret, pairingCode + "|" + std::to_string(fileIndex), nonceHex);
+        auto nonce = deriveNonce(nonceHex);
+        fileCipher.reset(new ChaCha20(key, nonce, static_cast<std::uint32_t>(startOffset / 64ULL)));
+        advanceCipher(*fileCipher, startOffset);
+    }
+
     {
         std::ios::openmode mode = std::ios::binary | (startOffset > 0 ? std::ios::app : std::ios::trunc);
         std::ofstream outFile(partPath, mode);
@@ -121,7 +146,9 @@ bool receiveFileWithResume(SOCKET clientSock,
 
         std::vector<char> buffer(kChunkSize);
         std::uint64_t totalReceived = startOffset;
+        std::uint64_t receivedNow = 0;
         int lastPercent = -1;
+        DWORD startTick = GetTickCount();
 
         if (fileSize == 0) {
             printProgressBar(0, 0, "Receiving");
@@ -148,6 +175,11 @@ bool receiveFileWithResume(SOCKET clientSock,
                 return false;
             }
 
+            if (fileCipher != nullptr) {
+                fileCipher->process(reinterpret_cast<std::uint8_t*>(buffer.data()),
+                                    static_cast<std::size_t>(bytesRead));
+            }
+
             outFile.write(buffer.data(), bytesRead);
             if (!outFile) {
                 std::cerr << "\nFailed to write to partial file: " << partPath << '\n';
@@ -155,9 +187,16 @@ bool receiveFileWithResume(SOCKET clientSock,
             }
 
             totalReceived += static_cast<std::uint64_t>(bytesRead);
+            receivedNow += static_cast<std::uint64_t>(bytesRead);
+
+            DWORD elapsedMs = GetTickCount() - startTick;
+            double speed = (elapsedMs > 0)
+                               ? (static_cast<double>(receivedNow) * 1000.0 / static_cast<double>(elapsedMs))
+                               : 0.0;
+
             int percent = static_cast<int>((totalReceived * 100) / fileSize);
             if (percent != lastPercent || totalReceived == fileSize) {
-                printProgressBar(totalReceived, fileSize, "Receiving");
+                printProgressBar(totalReceived, fileSize, "Receiving", speed);
                 lastPercent = percent;
             }
         }
@@ -217,14 +256,28 @@ bool promptAcceptTransfer(const std::string& clientIp, std::uint32_t fileCount) 
     return first == 'y';
 }
 
+void printUsage(const char* progName) {
+    std::cout << "wifi-share server v" << kVersion << "\n\n"
+              << "Usage:\n"
+              << "  " << progName << " [output_dir] [-p <port>] [--code <code>] [--auto-accept] [--config <file>]\n";
+}
+
 }
 
 int main(int argc, char* argv[]) {
     std::string configPath = "wifi-share.conf";
     for (int i = 1; i < argc; ++i) {
-        if (std::string(argv[i]) == "--config" && i + 1 < argc) {
+        std::string arg = argv[i];
+        if (arg == "-h" || arg == "--help") {
+            printUsage(argv[0]);
+            return 0;
+        }
+        if (arg == "-v" || arg == "--version") {
+            std::cout << "wifi-share v" << kVersion << '\n';
+            return 0;
+        }
+        if (arg == "--config" && i + 1 < argc) {
             configPath = argv[i + 1];
-            break;
         }
     }
 
@@ -297,6 +350,7 @@ int main(int argc, char* argv[]) {
             return 1;
         }
 
+        tuneTcpSocket(clientSock.get());
         std::cout << "Client connected from " << clientIp << '\n';
         logger.info("Client connected from " + clientIp);
 
@@ -307,11 +361,18 @@ int main(int argc, char* argv[]) {
         }
 
         std::uint32_t fileCount = 0;
-        RecvStatus batchStatus = recvBatchHeader(clientSock.get(), fileCount);
-        if (batchStatus != RecvStatus::Ok) {
-            if (batchStatus == RecvStatus::Closed) {
-                std::cerr << "Client disconnected before sending batch header.\n";
-            }
+        if (recvBatchHeader(clientSock.get(), fileCount) != RecvStatus::Ok) {
+            std::cerr << "Client disconnected before sending batch header.\n";
+            return 1;
+        }
+
+        std::string encMode;
+        std::string clientPubStr;
+        std::string nonceHex;
+        if (recvFramedString(clientSock.get(), encMode, 16) != RecvStatus::Ok ||
+            recvFramedString(clientSock.get(), clientPubStr, 64) != RecvStatus::Ok ||
+            recvFramedString(clientSock.get(), nonceHex, 64) != RecvStatus::Ok) {
+            std::cerr << "Client disconnected during crypto handshake.\n";
             return 1;
         }
 
@@ -329,11 +390,24 @@ int main(int argc, char* argv[]) {
             return 0;
         }
 
-        if (!sendFramedString(clientSock.get(), "ACCEPT")) {
-            return 1;
+        bool encrypt = (encMode == "ENC");
+        std::uint64_t sharedSecret = 0;
+        if (encrypt) {
+            std::uint64_t clientPub = std::stoull(clientPubStr);
+            std::uint64_t serverPriv = generateRandomUint64() | 1ULL;
+            std::uint64_t serverPub = dhPublicKey(serverPriv);
+            sharedSecret = dhSharedSecret(clientPub, serverPriv);
+            if (!sendFramedString(clientSock.get(), "ACCEPT|" + std::to_string(serverPub))) {
+                return 1;
+            }
+        } else {
+            if (!sendFramedString(clientSock.get(), "ACCEPT")) {
+                return 1;
+            }
         }
 
-        std::cout << "Incoming batch: " << fileCount << " file(s)\n";
+        std::cout << "Incoming batch: " << fileCount << " file(s) ("
+                  << (encrypt ? "ChaCha20 encrypted" : "unencrypted") << ")\n";
         logger.info("Accepted batch of " + std::to_string(fileCount) + " file(s) from " + clientIp);
 
         for (std::uint32_t i = 0; i < fileCount; ++i) {
@@ -353,7 +427,8 @@ int main(int argc, char* argv[]) {
             std::cout << "[" << (i + 1) << "/" << fileCount << "] "
                       << relPath << " (" << formatBytes(fileSize) << ")\n";
 
-            if (!receiveFileWithResume(clientSock.get(), outputPath, fileSize, expectedSha256, logger)) {
+            if (!receiveFileWithResume(clientSock.get(), outputPath, fileSize, expectedSha256,
+                                       encrypt, sharedSecret, pairingCode, nonceHex, i, logger)) {
                 return 1;
             }
 
