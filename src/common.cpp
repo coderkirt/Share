@@ -201,6 +201,14 @@ bool isDisconnectError(int errorCode) {
            errorCode == WSAESHUTDOWN || errorCode == WSAENOTCONN;
 }
 
+void tuneTcpSocket(SOCKET sock) {
+    int bufSize = 262144;
+    setsockopt(sock, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&bufSize), sizeof(bufSize));
+    setsockopt(sock, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&bufSize), sizeof(bufSize));
+    BOOL noDelay = TRUE;
+    setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&noDelay), sizeof(noDelay));
+}
+
 bool sendAll(SOCKET sock, const char* data, std::size_t size) {
     std::size_t totalSent = 0;
     while (totalSent < size) {
@@ -523,7 +531,10 @@ std::string formatBytes(std::uint64_t bytes) {
     return oss.str();
 }
 
-void printProgressBar(std::uint64_t transferred, std::uint64_t total, const std::string& label) {
+void printProgressBar(std::uint64_t transferred,
+                      std::uint64_t total,
+                      const std::string& label,
+                      double bytesPerSec) {
     constexpr int kBarWidth = 30;
     double ratio = (total == 0) ? 1.0 : static_cast<double>(transferred) / static_cast<double>(total);
     ratio = std::min(1.0, std::max(0.0, ratio));
@@ -542,8 +553,11 @@ void printProgressBar(std::uint64_t transferred, std::uint64_t total, const std:
         }
     }
     std::cout << "] " << std::setw(3) << percent << "% ("
-              << formatBytes(transferred) << " / " << formatBytes(total) << ")   "
-              << std::flush;
+              << formatBytes(transferred) << " / " << formatBytes(total) << ")";
+    if (bytesPerSec > 0.0) {
+        std::cout << " " << formatBytes(static_cast<std::uint64_t>(bytesPerSec)) << "/s";
+    }
+    std::cout << "   " << std::flush;
 
     if (transferred >= total) {
         std::cout << '\n';

@@ -54,6 +54,7 @@ private:
 std::string formatWsaError(int errorCode);
 void printWsaError(const std::string& context, int errorCode);
 bool isDisconnectError(int errorCode);
+void tuneTcpSocket(SOCKET sock);
 
 bool sendAll(SOCKET sock, const char* data, std::size_t size);
 RecvStatus recvAll(SOCKET sock, char* data, std::size_t size);
@@ -77,4 +78,7 @@ std::string sanitizeRelativePath(const std::string& rawPath);
 std::string joinWindowsPath(const std::string& base, const std::string& rel);
 std::string extractBaseName(const std::string& path);
 std::string formatBytes(std::uint64_t bytes);
-void printProgressBar(std::uint64_t transferred, std::uint64_t total, const std::string& label);
+void printProgressBar(std::uint64_t transferred,
+                      std::uint64_t total,
+                      const std::string& label,
+                      double bytesPerSec = 0.0);
