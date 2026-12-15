@@ -119,6 +119,7 @@ export interface DropLinkApi {
   cancelTransfer: (transferId: string) => Promise<void>;
   removeContact: (contactId: string) => Promise<TrustedContact[]>;
   clearHistory: () => Promise<void>;
+  getPathForFile: (file: File) => string;
   onStateUpdated: (cb: (state: AppStateSnapshot) => void) => () => void;
   onIncomingOffer: (cb: (offer: IncomingOfferPrompt) => void) => () => void;
   onTransferProgress: (cb: (progress: TransferProgress) => void) => () => void;

@@ -5,6 +5,7 @@ import {
   AppSettings,
   AppStateSnapshot,
   IncomingOfferPrompt,
+  ReceivingMode,
   RespondOfferRequest,
   SendFilesRequest,
   TransferProgress
@@ -15,17 +16,20 @@ import { DropLinkServer } from "./server";
 import { SettingsStore } from "./settings";
 import { TransferClient } from "./transferClient";
 import { TransferServer } from "./transferServer";
+import { createAppIcon, DropLinkTray } from "./tray";
 
 interface LaunchArgs {
   port: number;
   userDataDir?: string;
   deviceName?: string;
+  noTray: boolean;
 }
 
 function parseLaunchArgs(argv: string[]): LaunchArgs {
   let port = Number(process.env.DROPLINK_PORT || 0);
   let userDataDir = process.env.DROPLINK_USER_DATA_DIR || undefined;
   let deviceName = process.env.DROPLINK_NAME || undefined;
+  let noTray = process.env.DROPLINK_NO_TRAY === "1";
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -39,13 +43,16 @@ function parseLaunchArgs(argv: string[]): LaunchArgs {
       deviceName = arg.slice("--name=".length);
     } else if (arg === "--name" && argv[i + 1]) {
       deviceName = argv[++i];
+    } else if (arg === "--no-tray") {
+      noTray = true;
     }
   }
 
   return {
     port: Number.isFinite(port) && port >= 0 ? port : 0,
     userDataDir,
-    deviceName
+    deviceName,
+    noTray
   };
 }
 
@@ -61,6 +68,9 @@ let server: DropLinkServer;
 let discovery: DiscoveryManager;
 let transferServer: TransferServer;
 let transferClient: TransferClient;
+let tray: DropLinkTray | null = null;
+let lastActiveReceivingMode: ReceivingMode = "everyone";
+let isQuitting = false;
 
 function getActiveTransfer(): TransferProgress | null {
   return transferClient.getActiveTransfer() || transferServer.getActiveTransfer();
@@ -81,7 +91,16 @@ function getSnapshot(): AppStateSnapshot {
   };
 }
 
+function syncTray(): void {
+  if (!tray) {
+    return;
+  }
+  const settings = store.getSettings();
+  tray.update(settings.deviceName, settings.receivingMode, server.getPort());
+}
+
 function broadcastState(): void {
+  syncTray();
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send(IPC_CHANNELS.STATE_UPDATED, getSnapshot());
   }
@@ -95,6 +114,7 @@ function sendToRenderer(channel: string, payload: unknown): void {
 
 function showAndFocusWindow(): void {
   if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow();
     return;
   }
   if (mainWindow.isMinimized()) {
@@ -106,13 +126,26 @@ function showAndFocusWindow(): void {
   mainWindow.focus();
 }
 
+function toggleReceivingFromTray(): void {
+  const current = store.getSettings().receivingMode;
+  const nextMode: ReceivingMode = current === "off" ? lastActiveReceivingMode : "off";
+  if (current !== "off") {
+    lastActiveReceivingMode = current;
+  }
+  const updated = store.updateSettings({ receivingMode: nextMode });
+  discovery.updateMeta({ receivingMode: updated.receivingMode });
+  broadcastState();
+}
+
 function createWindow(): void {
   mainWindow = new BrowserWindow({
-    width: 980,
-    height: 680,
+    width: 1020,
+    height: 700,
     minWidth: 800,
     minHeight: 560,
     title: "DropLink",
+    icon: createAppIcon(),
+    autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
@@ -126,6 +159,13 @@ function createWindow(): void {
     void mainWindow.loadFile(path.join(__dirname, "../../renderer/index.html"));
   }
 
+  mainWindow.on("close", (event) => {
+    if (!isQuitting && tray && !launchArgs.noTray) {
+      event.preventDefault();
+      mainWindow?.hide();
+    }
+  });
+
   mainWindow.on("closed", () => {
     mainWindow = null;
   });
@@ -135,6 +175,9 @@ function registerIpc(): void {
   ipcMain.handle(IPC_CHANNELS.GET_STATE, () => getSnapshot());
 
   ipcMain.handle(IPC_CHANNELS.UPDATE_SETTINGS, (_event, patch: Partial<AppSettings>) => {
+    if (patch.receivingMode && patch.receivingMode !== "off") {
+      lastActiveReceivingMode = patch.receivingMode;
+    }
     const updated = store.updateSettings(patch);
     discovery.updateMeta({
       deviceName: updated.deviceName,
@@ -193,7 +236,22 @@ function registerIpc(): void {
     if (!peer) {
       throw new Error("Target device is no longer visible on the network");
     }
-    await transferClient.sendFiles(peer, req.filePaths);
+    try {
+      await transferClient.sendFiles(peer, req.filePaths);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (
+        msg.includes("ECONNREFUSED") ||
+        msg.includes("ETIMEDOUT") ||
+        msg.includes("EHOSTUNREACH") ||
+        msg.includes("timed out")
+      ) {
+        server.reportReceiveFailure(
+          `Could not reach ${peer.name} (${peer.ip}:${peer.port}). Check Windows Firewall on both PCs.`
+        );
+      }
+      throw err;
+    }
   });
 
   ipcMain.handle(IPC_CHANNELS.RESPOND_OFFER, (_event, req: RespondOfferRequest) => {
@@ -221,6 +279,10 @@ async function bootstrap(): Promise<void> {
   store = new SettingsStore(launchArgs.userDataDir);
   if (launchArgs.deviceName) {
     store.updateSettings({ deviceName: launchArgs.deviceName });
+  }
+  const initialMode = store.getSettings().receivingMode;
+  if (initialMode !== "off") {
+    lastActiveReceivingMode = initialMode;
   }
 
   cert = loadOrCreateCertificate(launchArgs.userDataDir);
@@ -268,6 +330,21 @@ async function bootstrap(): Promise<void> {
   });
   transferClient.on("state-changed", () => broadcastState());
 
+  if (!launchArgs.noTray) {
+    tray = new DropLinkTray({
+      onToggleReceiving: toggleReceivingFromTray,
+      onShowWindow: showAndFocusWindow,
+      onOpenDownloads: () => {
+        void shell.openPath(store.getSettings().downloadDir);
+      },
+      onQuit: () => {
+        isQuitting = true;
+        app.quit();
+      }
+    });
+    tray.init();
+  }
+
   registerIpc();
   createWindow();
 
@@ -281,12 +358,19 @@ async function bootstrap(): Promise<void> {
   }
 }
 
+app.on("before-quit", () => {
+  isQuitting = true;
+});
+
 void app.whenReady().then(bootstrap);
 
 app.on("window-all-closed", () => {
-  discovery?.stop();
-  server?.stop();
-  if (process.platform !== "darwin") {
-    app.quit();
+  if (isQuitting || !tray || launchArgs.noTray) {
+    discovery?.stop();
+    server?.stop();
+    tray?.destroy();
+    if (process.platform !== "darwin") {
+      app.quit();
+    }
   }
 });

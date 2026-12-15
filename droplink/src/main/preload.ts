@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from "electron";
+import { contextBridge, ipcRenderer, webUtils } from "electron";
 import { IPC_CHANNELS } from "../shared/constants";
 import {
   AppSettings,
@@ -32,6 +32,7 @@ const api: DropLinkApi = {
   removeContact: (contactId: string): Promise<TrustedContact[]> =>
     ipcRenderer.invoke(IPC_CHANNELS.REMOVE_CONTACT, contactId),
   clearHistory: (): Promise<void> => ipcRenderer.invoke(IPC_CHANNELS.CLEAR_HISTORY),
+  getPathForFile: (file: File): string => webUtils.getPathForFile(file),
 
   onStateUpdated: (cb: (state: AppStateSnapshot) => void): (() => void) => {
     const listener = (_event: Electron.IpcRendererEvent, state: AppStateSnapshot) => cb(state);
