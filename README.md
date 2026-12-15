@@ -30,11 +30,19 @@ See [docs/architecture.md](docs/architecture.md) for the component diagram, prot
 ## Build
 
 ```powershell
-g++ -std=c++17 -Wall -Wextra src/server.cpp src/common.cpp src/sha256.cpp src/discovery.cpp src/config.cpp src/logger.cpp src/crypto.cpp -o server.exe -lws2_32
-g++ -std=c++17 -Wall -Wextra src/client.cpp src/common.cpp src/sha256.cpp src/discovery.cpp src/config.cpp src/logger.cpp src/crypto.cpp -o client.exe -lws2_32
+g++ -std=c++17 -Wall -Wextra src/gui_main.cpp src/transfer.cpp src/common.cpp src/sha256.cpp src/discovery.cpp src/config.cpp src/logger.cpp src/crypto.cpp -o wifi-share-gui.exe -lws2_32 -lcomdlg32 -lcomctl32 -lshell32 -lole32 -lgdi32 -mwindows
+g++ -std=c++17 -Wall -Wextra src/server.cpp src/transfer.cpp src/common.cpp src/sha256.cpp src/discovery.cpp src/config.cpp src/logger.cpp src/crypto.cpp -o server.exe -lws2_32
+g++ -std=c++17 -Wall -Wextra src/client.cpp src/transfer.cpp src/common.cpp src/sha256.cpp src/discovery.cpp src/config.cpp src/logger.cpp src/crypto.cpp -o client.exe -lws2_32
 ```
 
-## Usage
+## GUI App (Recommended)
+
+Double-click `wifi-share-gui.exe` (or run `.\wifi-share-gui.exe` once) — no terminal commands required:
+
+1. On the receiving laptop, click **RECEIVE FILES** to start listening immediately and view the 4-digit pairing code.
+2. On the sending laptop, click **SEND FILES**, select the receiver from **Nearby Laptops** (or enter its IP), enter the pairing code, click **+ Add Files** / **+ Add Folder** (or drag & drop), and click **SEND NOW**.
+
+## CLI Usage
 
 1. On the **receiving** laptop, start the server:
 
@@ -88,7 +96,7 @@ New-NetFirewallRule -DisplayName "wifi-share UDP Discovery" -Direction Inbound -
 Run the unit and loopback protocol test suite:
 
 ```powershell
-g++ -std=c++17 -Wall -Wextra tests/test_main.cpp src/common.cpp src/sha256.cpp src/discovery.cpp src/config.cpp src/logger.cpp src/crypto.cpp -o tests.exe -lws2_32
+g++ -std=c++17 -Wall -Wextra tests/test_main.cpp src/transfer.cpp src/common.cpp src/sha256.cpp src/discovery.cpp src/config.cpp src/logger.cpp src/crypto.cpp -o tests.exe -lws2_32
 .\tests.exe
 ```
 
