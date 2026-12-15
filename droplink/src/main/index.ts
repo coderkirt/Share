@@ -1,11 +1,20 @@
 import { app, BrowserWindow, dialog, ipcMain, shell } from "electron";
 import path from "path";
 import { IPC_CHANNELS } from "../shared/constants";
-import { AppSettings, AppStateSnapshot } from "../shared/types";
+import {
+  AppSettings,
+  AppStateSnapshot,
+  IncomingOfferPrompt,
+  RespondOfferRequest,
+  SendFilesRequest,
+  TransferProgress
+} from "../shared/types";
 import { DeviceCertificate, loadOrCreateCertificate } from "./cert";
 import { DiscoveryManager, getPrimaryLocalIpv4 } from "./discovery";
 import { DropLinkServer } from "./server";
 import { SettingsStore } from "./settings";
+import { TransferClient } from "./transferClient";
+import { TransferServer } from "./transferServer";
 
 interface LaunchArgs {
   port: number;
@@ -50,6 +59,12 @@ let store: SettingsStore;
 let cert: DeviceCertificate;
 let server: DropLinkServer;
 let discovery: DiscoveryManager;
+let transferServer: TransferServer;
+let transferClient: TransferClient;
+
+function getActiveTransfer(): TransferProgress | null {
+  return transferClient.getActiveTransfer() || transferServer.getActiveTransfer();
+}
 
 function getSnapshot(): AppStateSnapshot {
   return {
@@ -60,8 +75,8 @@ function getSnapshot(): AppStateSnapshot {
     peers: discovery.getPeers(),
     contacts: store.getContacts(),
     history: store.getHistory(),
-    activeTransfer: null,
-    pendingOffer: null,
+    activeTransfer: getActiveTransfer(),
+    pendingOffer: transferServer.getPendingOffer(),
     firewall: server.getFirewallStatus()
   };
 }
@@ -70,6 +85,25 @@ function broadcastState(): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send(IPC_CHANNELS.STATE_UPDATED, getSnapshot());
   }
+}
+
+function sendToRenderer(channel: string, payload: unknown): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send(channel, payload);
+  }
+}
+
+function showAndFocusWindow(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return;
+  }
+  if (mainWindow.isMinimized()) {
+    mainWindow.restore();
+  }
+  if (!mainWindow.isVisible()) {
+    mainWindow.show();
+  }
+  mainWindow.focus();
 }
 
 function createWindow(): void {
@@ -154,6 +188,23 @@ function registerIpc(): void {
     await shell.openPath(dir);
   });
 
+  ipcMain.handle(IPC_CHANNELS.SEND_FILES, async (_event, req: SendFilesRequest) => {
+    const peer = discovery.getPeers().find((p) => p.id === req.peerId);
+    if (!peer) {
+      throw new Error("Target device is no longer visible on the network");
+    }
+    await transferClient.sendFiles(peer, req.filePaths);
+  });
+
+  ipcMain.handle(IPC_CHANNELS.RESPOND_OFFER, (_event, req: RespondOfferRequest) => {
+    transferServer.respondToOffer(req.transferId, req.accepted, Boolean(req.trustSender));
+  });
+
+  ipcMain.handle(IPC_CHANNELS.CANCEL_TRANSFER, (_event, transferId: string) => {
+    transferClient.cancelTransfer(transferId);
+    transferServer.cancelTransfer(transferId);
+  });
+
   ipcMain.handle(IPC_CHANNELS.CLEAR_HISTORY, () => {
     store.clearHistory();
     broadcastState();
@@ -174,6 +225,8 @@ async function bootstrap(): Promise<void> {
 
   cert = loadOrCreateCertificate(launchArgs.userDataDir);
   server = new DropLinkServer(cert, launchArgs.port);
+  transferServer = new TransferServer(server, store);
+  transferClient = new TransferClient(store, cert);
 
   const settings = store.getSettings();
   discovery = new DiscoveryManager({
@@ -191,11 +244,29 @@ async function bootstrap(): Promise<void> {
   });
 
   server.on("firewall-warning", (warning) => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send(IPC_CHANNELS.FIREWALL_WARNING, warning);
-    }
+    sendToRenderer(IPC_CHANNELS.FIREWALL_WARNING, warning);
     broadcastState();
   });
+
+  transferServer.on("incoming-offer", (offer: IncomingOfferPrompt) => {
+    showAndFocusWindow();
+    sendToRenderer(IPC_CHANNELS.INCOMING_OFFER, offer);
+  });
+  transferServer.on("transfer-progress", (progress: TransferProgress) => {
+    sendToRenderer(IPC_CHANNELS.TRANSFER_PROGRESS, progress);
+  });
+  transferServer.on("transfer-finished", (summary) => {
+    sendToRenderer(IPC_CHANNELS.TRANSFER_FINISHED, summary);
+  });
+  transferServer.on("state-changed", () => broadcastState());
+
+  transferClient.on("transfer-progress", (progress: TransferProgress) => {
+    sendToRenderer(IPC_CHANNELS.TRANSFER_PROGRESS, progress);
+  });
+  transferClient.on("transfer-finished", (summary) => {
+    sendToRenderer(IPC_CHANNELS.TRANSFER_FINISHED, summary);
+  });
+  transferClient.on("state-changed", () => broadcastState());
 
   registerIpc();
   createWindow();
