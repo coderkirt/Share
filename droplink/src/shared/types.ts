@@ -100,6 +100,12 @@ export interface RespondOfferRequest {
   trustSender?: boolean;
 }
 
+export interface TransferFinishedSummary {
+  transferId: string;
+  status: TransferStatus;
+  error?: string;
+}
+
 export interface DropLinkApi {
   getState: () => Promise<AppStateSnapshot>;
   updateSettings: (patch: Partial<AppSettings>) => Promise<AppSettings>;
@@ -116,6 +122,7 @@ export interface DropLinkApi {
   onStateUpdated: (cb: (state: AppStateSnapshot) => void) => () => void;
   onIncomingOffer: (cb: (offer: IncomingOfferPrompt) => void) => () => void;
   onTransferProgress: (cb: (progress: TransferProgress) => void) => () => void;
+  onTransferFinished: (cb: (summary: TransferFinishedSummary) => void) => () => void;
   onFirewallWarning: (cb: (warning: FirewallStatus) => void) => () => void;
 }
 

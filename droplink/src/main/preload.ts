@@ -8,6 +8,7 @@ import {
   IncomingOfferPrompt,
   RespondOfferRequest,
   SendFilesRequest,
+  TransferFinishedSummary,
   TransferProgress,
   TrustedContact
 } from "../shared/types";
@@ -49,6 +50,13 @@ const api: DropLinkApi = {
       cb(progress);
     ipcRenderer.on(IPC_CHANNELS.TRANSFER_PROGRESS, listener);
     return () => ipcRenderer.removeListener(IPC_CHANNELS.TRANSFER_PROGRESS, listener);
+  },
+
+  onTransferFinished: (cb: (summary: TransferFinishedSummary) => void): (() => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, summary: TransferFinishedSummary) =>
+      cb(summary);
+    ipcRenderer.on(IPC_CHANNELS.TRANSFER_FINISHED, listener);
+    return () => ipcRenderer.removeListener(IPC_CHANNELS.TRANSFER_FINISHED, listener);
   },
 
   onFirewallWarning: (cb: (warning: FirewallStatus) => void): (() => void) => {
