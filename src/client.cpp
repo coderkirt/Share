@@ -1,130 +1,16 @@
 #include "common.hpp"
 #include "config.hpp"
-#include "crypto.hpp"
 #include "discovery.hpp"
 #include "logger.hpp"
-#include "sha256.hpp"
+#include "transfer.hpp"
 
-#include <windows.h>
-
-#include <algorithm>
-#include <fstream>
-#include <iomanip>
 #include <iostream>
-#include <memory>
 #include <string>
 #include <vector>
 
 namespace {
 
 const std::string kVersion = "1.0.0";
-
-SocketGuard createTcpSocket() {
-    SOCKET raw = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (raw == INVALID_SOCKET) {
-        printWsaError("socket()", WSAGetLastError());
-        return SocketGuard{};
-    }
-    return SocketGuard{raw};
-}
-
-bool connectToServer(SOCKET sock, const std::string& ip, unsigned short port) {
-    sockaddr_in addr{};
-    int addrSize = sizeof(addr);
-    if (WSAStringToAddressA(const_cast<char*>(ip.c_str()), AF_INET, nullptr,
-                            reinterpret_cast<sockaddr*>(&addr), &addrSize) != 0) {
-        printWsaError("WSAStringToAddressA(" + ip + ")", WSAGetLastError());
-        return false;
-    }
-
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-
-    if (connect(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
-        printWsaError("connect()", WSAGetLastError());
-        return false;
-    }
-
-    return true;
-}
-
-void advanceCipher(ChaCha20& cipher, std::uint64_t offset) {
-    std::uint64_t rem = offset % 64ULL;
-    if (rem > 0) {
-        std::vector<std::uint8_t> pad(static_cast<std::size_t>(rem), 0);
-        cipher.process(pad.data(), pad.size());
-    }
-}
-
-bool sendFileFromOffset(SOCKET sock,
-                        const FileEntry& entry,
-                        std::uint64_t offset,
-                        ChaCha20* cipher,
-                        const std::string& label,
-                        std::uint64_t& bytesSentNowOut) {
-    bytesSentNowOut = 0;
-    std::ifstream file(entry.fullPath, std::ios::binary);
-    if (!file) {
-        std::cerr << "Failed to open file for reading: " << entry.fullPath << '\n';
-        return false;
-    }
-
-    if (offset > 0) {
-        file.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
-        if (!file) {
-            std::cerr << "Failed to seek file to offset " << offset << '\n';
-            return false;
-        }
-    }
-
-    std::vector<char> buffer(kChunkSize);
-    std::uint64_t totalSent = offset;
-    int lastPercent = -1;
-    DWORD startTick = GetTickCount();
-
-    if (entry.size == 0) {
-        printProgressBar(0, 0, label);
-        return true;
-    }
-
-    while (totalSent < entry.size) {
-        std::size_t toRead = static_cast<std::size_t>(
-            std::min<std::uint64_t>(kChunkSize, entry.size - totalSent));
-
-        file.read(buffer.data(), static_cast<std::streamsize>(toRead));
-        std::streamsize bytesRead = file.gcount();
-        if (bytesRead <= 0) {
-            std::cerr << "\nFailed while reading file: " << entry.fullPath << '\n';
-            return false;
-        }
-
-        if (cipher != nullptr) {
-            cipher->process(reinterpret_cast<std::uint8_t*>(buffer.data()),
-                            static_cast<std::size_t>(bytesRead));
-        }
-
-        if (!sendAll(sock, buffer.data(), static_cast<std::size_t>(bytesRead))) {
-            std::cerr << '\n';
-            return false;
-        }
-
-        totalSent += static_cast<std::uint64_t>(bytesRead);
-        bytesSentNowOut += static_cast<std::uint64_t>(bytesRead);
-
-        DWORD elapsedMs = GetTickCount() - startTick;
-        double speed = (elapsedMs > 0)
-                           ? (static_cast<double>(bytesSentNowOut) * 1000.0 / static_cast<double>(elapsedMs))
-                           : 0.0;
-
-        int percent = static_cast<int>((totalSent * 100) / entry.size);
-        if (percent != lastPercent || totalSent == entry.size) {
-            printProgressBar(totalSent, entry.size, label, speed);
-            lastPercent = percent;
-        }
-    }
-
-    return true;
-}
 
 bool parsePort(const std::string& text, unsigned short& portOut) {
     try {
@@ -139,27 +25,6 @@ bool parsePort(const std::string& text, unsigned short& portOut) {
         std::cerr << "Invalid port number: " << text << '\n';
         return false;
     }
-}
-
-bool parseResumeResponse(const std::string& response, bool& skipOut, std::uint64_t& offsetOut) {
-    if (response == "SKIP") {
-        skipOut = true;
-        offsetOut = 0;
-        return true;
-    }
-
-    const std::string prefix = "RESUME|";
-    if (response.compare(0, prefix.size(), prefix) == 0) {
-        try {
-            offsetOut = std::stoull(response.substr(prefix.size()));
-            skipOut = false;
-            return true;
-        } catch (const std::exception&) {
-            return false;
-        }
-    }
-
-    return false;
 }
 
 void printDevices(const std::vector<DiscoveredDevice>& devices) {
@@ -330,144 +195,25 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        SocketGuard sock = createTcpSocket();
-        if (!sock.valid()) {
+        ClientTransferOptions options;
+        options.serverIp = serverIp;
+        options.port = port;
+        options.pairingCode = pairingCode;
+        options.encrypt = encrypt;
+        options.files = std::move(files);
+
+        TransferCallbacks callbacks;
+        callbacks.onLog = [](const std::string& msg) {
+            std::cout << msg << '\n';
+        };
+        callbacks.onProgress = [](std::uint64_t transferred, std::uint64_t total,
+                                  double speed, const std::string& label) {
+            printProgressBar(transferred, total, label, speed);
+        };
+
+        if (!runClientTransfer(options, logger, callbacks)) {
             return 1;
         }
-
-        if (!connectToServer(sock.get(), serverIp, port)) {
-            logger.error("Failed to connect to " + serverIp + ":" + std::to_string(port));
-            return 1;
-        }
-
-        tuneTcpSocket(sock.get());
-        std::cout << "Connected to " << serverIp << ":" << port << '\n';
-        logger.info("Connected to " + serverIp + ":" + std::to_string(port));
-
-        std::uint64_t clientPriv = generateRandomUint64() | 1ULL;
-        std::uint64_t clientPub = dhPublicKey(clientPriv);
-        std::string nonceHex = generateRandomHex(12);
-
-        if (!sendFramedString(sock.get(), pairingCode)) {
-            return 1;
-        }
-        if (!sendBatchHeader(sock.get(), static_cast<std::uint32_t>(files.size()))) {
-            return 1;
-        }
-        if (!sendFramedString(sock.get(), encrypt ? "ENC" : "PLAIN")) {
-            return 1;
-        }
-        if (!sendFramedString(sock.get(), std::to_string(clientPub))) {
-            return 1;
-        }
-        if (!sendFramedString(sock.get(), nonceHex)) {
-            return 1;
-        }
-
-        std::cout << "Waiting for receiver approval...\n";
-        std::string response;
-        if (recvFramedString(sock.get(), response) != RecvStatus::Ok) {
-            std::cerr << "Did not receive approval response from server.\n";
-            return 1;
-        }
-
-        std::uint64_t sharedSecret = 0;
-        if (encrypt) {
-            const std::string acceptPrefix = "ACCEPT|";
-            if (response.compare(0, acceptPrefix.size(), acceptPrefix) != 0) {
-                std::cerr << "Transfer rejected: " << response << '\n';
-                logger.error("Transfer rejected: " + response);
-                return 1;
-            }
-            std::uint64_t serverPub = std::stoull(response.substr(acceptPrefix.size()));
-            sharedSecret = dhSharedSecret(serverPub, clientPriv);
-        } else if (response != "ACCEPT") {
-            std::cerr << "Transfer rejected: " << response << '\n';
-            logger.error("Transfer rejected: " + response);
-            return 1;
-        }
-
-        std::cout << "Approved (" << (encrypt ? "ChaCha20 encrypted" : "unencrypted")
-                  << "). Preparing " << files.size() << " file(s)...\n";
-
-        DWORD batchStart = GetTickCount();
-        std::uint64_t batchBytes = 0;
-
-        for (std::size_t i = 0; i < files.size(); ++i) {
-            const FileEntry& entry = files[i];
-            std::string sha256Hex;
-            if (!computeFileSha256(entry.fullPath, sha256Hex)) {
-                std::cerr << "Failed to compute SHA-256 for: " << entry.fullPath << '\n';
-                return 1;
-            }
-
-            std::cout << "[" << (i + 1) << "/" << files.size() << "] "
-                      << entry.relativePath << " (" << formatBytes(entry.size) << ")\n";
-
-            if (!sendFileHeader(sock.get(), entry.relativePath, entry.size, sha256Hex)) {
-                return 1;
-            }
-
-            std::string resumeMsg;
-            if (recvFramedString(sock.get(), resumeMsg, 128) != RecvStatus::Ok) {
-                std::cerr << "Did not receive resume status from server.\n";
-                return 1;
-            }
-
-            bool skipFile = false;
-            std::uint64_t offset = 0;
-            if (!parseResumeResponse(resumeMsg, skipFile, offset) || offset > entry.size) {
-                std::cerr << "Invalid resume response: " << resumeMsg << '\n';
-                return 1;
-            }
-
-            if (skipFile) {
-                std::cout << "Already exists on receiver (verified), skipping.\n";
-                logger.info("Skipped existing file: " + entry.relativePath);
-                continue;
-            }
-
-            if (offset > 0) {
-                std::cout << "Resuming from " << formatBytes(offset) << "...\n";
-                logger.info("Resuming " + entry.relativePath + " at offset " + std::to_string(offset));
-            }
-
-            std::unique_ptr<ChaCha20> fileCipher;
-            if (encrypt) {
-                auto key = deriveSessionKey(sharedSecret, pairingCode + "|" + std::to_string(i), nonceHex);
-                auto nonce = deriveNonce(nonceHex);
-                fileCipher.reset(new ChaCha20(key, nonce, static_cast<std::uint32_t>(offset / 64ULL)));
-                advanceCipher(*fileCipher, offset);
-            }
-
-            std::uint64_t sentNow = 0;
-            if (!sendFileFromOffset(sock.get(), entry, offset, fileCipher.get(), "Sending", sentNow)) {
-                logger.error("Failed sending " + entry.relativePath);
-                return 1;
-            }
-
-            batchBytes += sentNow;
-            logger.info("Sent " + entry.relativePath + " (" + std::to_string(entry.size) + " bytes)");
-        }
-
-        if (shutdown(sock.get(), SD_SEND) == SOCKET_ERROR) {
-            int err = WSAGetLastError();
-            if (!isDisconnectError(err)) {
-                printWsaError("shutdown()", err);
-                return 1;
-            }
-        }
-
-        double elapsedSec = static_cast<double>(GetTickCount() - batchStart) / 1000.0;
-        double avgSpeed = (elapsedSec > 0.0) ? (static_cast<double>(batchBytes) / elapsedSec) : 0.0;
-        std::cout << "Done: " << files.size() << " file(s), " << formatBytes(batchBytes)
-                  << " in " << std::fixed << std::setprecision(2) << elapsedSec << " s";
-        if (avgSpeed > 0.0) {
-            std::cout << " (" << formatBytes(static_cast<std::uint64_t>(avgSpeed)) << "/s)";
-        }
-        std::cout << '\n';
-
-        logger.info("Batch complete (" + std::to_string(files.size()) + " files)");
     } catch (const std::exception& ex) {
         std::cerr << ex.what() << '\n';
         logger.error(ex.what());

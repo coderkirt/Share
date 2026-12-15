@@ -4,6 +4,7 @@
 #include "../src/discovery.hpp"
 #include "../src/logger.hpp"
 #include "../src/sha256.hpp"
+#include "../src/transfer.hpp"
 
 #include <windows.h>
 
@@ -275,6 +276,12 @@ void testCrypto() {
     ChaCha20 dec(key, nonce);
     dec.process(data.data(), data.size());
     check(std::string(data.begin(), data.end()) == original, "ChaCha20 decrypts back to original");
+
+    std::string code = generateRandomPairingCode();
+    check(code.size() == 4, "pairing code is 4 digits");
+
+    WsaGuard wsa;
+    check(!getPrimaryLocalIp().empty(), "getPrimaryLocalIp non-empty");
 }
 
 }
