@@ -11,7 +11,9 @@ export interface DeviceCertificate {
 }
 
 export function loadOrCreateCertificate(customUserDataDir?: string): DeviceCertificate {
-  const baseDir = customUserDataDir || app.getPath("userData");
+  const electronUserData =
+    app && typeof app.getPath === "function" ? app.getPath("userData") : ".";
+  const baseDir = customUserDataDir || electronUserData;
   fs.mkdirSync(baseDir, { recursive: true });
   const certPath = path.join(baseDir, "droplink-cert.json");
 

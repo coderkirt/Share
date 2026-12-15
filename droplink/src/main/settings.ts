@@ -20,10 +20,14 @@ const MAX_HISTORY_ITEMS = 100;
 
 export class SettingsStore {
   private readonly storePath: string;
+  private readonly defaultDownloadDir?: string;
   private data: PersistedStore;
 
-  constructor(customUserDataDir?: string) {
-    const baseDir = customUserDataDir || app.getPath("userData");
+  constructor(customUserDataDir?: string, defaultDownloadDir?: string) {
+    const electronUserData =
+      app && typeof app.getPath === "function" ? app.getPath("userData") : os.tmpdir();
+    const baseDir = customUserDataDir || electronUserData;
+    this.defaultDownloadDir = defaultDownloadDir;
     fs.mkdirSync(baseDir, { recursive: true });
     this.storePath = path.join(baseDir, "droplink-store.json");
     this.data = this.load();
@@ -32,13 +36,20 @@ export class SettingsStore {
   private defaultSettings(): AppSettings {
     let downloadsBase = os.homedir();
     try {
-      downloadsBase = app.getPath("downloads");
+      if (app && typeof app.getPath === "function") {
+        downloadsBase = app.getPath("downloads");
+      } else {
+        downloadsBase = path.join(os.homedir(), "Downloads");
+      }
     } catch {
       downloadsBase = path.join(os.homedir(), "Downloads");
     }
 
-    const defaultDir = path.join(downloadsBase, "DropLink");
-    fs.mkdirSync(defaultDir, { recursive: true });
+    const defaultDir = this.defaultDownloadDir || path.join(downloadsBase, "DropLink");
+    try {
+      fs.mkdirSync(defaultDir, { recursive: true });
+    } catch {
+    }
 
     return {
       deviceId: crypto.randomUUID(),
@@ -69,7 +80,10 @@ export class SettingsStore {
         receivingMode: this.normalizeMode(parsed.settings?.receivingMode),
         downloadDir: parsed.settings?.downloadDir || defaults.downloadDir
       };
-      fs.mkdirSync(settings.downloadDir, { recursive: true });
+      try {
+        fs.mkdirSync(settings.downloadDir, { recursive: true });
+      } catch {
+      }
 
       return {
         settings,
