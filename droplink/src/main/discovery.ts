@@ -96,14 +96,15 @@ export class DiscoveryManager extends EventEmitter {
     }
 
     if (this.bonjour) {
+      const instance = this.bonjour;
+      this.bonjour = null;
       try {
-        this.bonjour.unpublishAll(() => {
-          this.bonjour?.destroy();
+        instance.unpublishAll(() => {
+          instance.destroy();
         });
       } catch {
-        this.bonjour.destroy();
+        instance.destroy();
       }
-      this.bonjour = null;
     }
 
     this.peers.clear();
