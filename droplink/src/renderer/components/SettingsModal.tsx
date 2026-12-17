@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { AppStateSnapshot, ReceivingMode } from "../../shared/types";
 
 interface SettingsModalProps {
@@ -25,10 +25,24 @@ export default function SettingsModal({
   onOpenFirewallHelp
 }: SettingsModalProps) {
   const [nameInput, setNameInput] = useState(state.settings.deviceName);
+  const [savedNotice, setSavedNotice] = useState(false);
+
+  useEffect(() => {
+    if (open) {
+      setNameInput(state.settings.deviceName);
+      setSavedNotice(false);
+    }
+  }, [open, state.settings.deviceName]);
 
   if (!open) {
     return null;
   }
+
+  const handleSaveName = async () => {
+    await onSaveName(nameInput);
+    setSavedNotice(true);
+    setTimeout(() => setSavedNotice(false), 1500);
+  };
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -49,8 +63,8 @@ export default function SettingsModal({
               value={nameInput}
               onChange={(e) => setNameInput(e.target.value)}
             />
-            <button className="btn btn-primary" onClick={() => void onSaveName(nameInput)}>
-              Save
+            <button className="btn btn-primary" onClick={() => void handleSaveName()}>
+              {savedNotice ? "Saved" : "Save"}
             </button>
           </div>
         </div>
