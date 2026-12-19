@@ -2,6 +2,7 @@
   "name": "droplink",
   "version": "0.1.0",
   "description": "Peer-to-peer AirDrop-style LAN file sharing desktop app",
+  "author": "DropLink Contributors",
   "main": "dist/electron/main/index.js",
   "scripts": {
     "dev": "concurrently -k \"vite\" \"wait-on tcp:5173 && tsc -p tsconfig.main.json && cross-env NODE_ENV=development electron .\"",
@@ -10,6 +11,7 @@
     "build": "npm run build:main && npm run build:renderer",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.main.json --noEmit",
     "test": "tsc -p tsconfig.test.json && node --test dist/tests/tests/transfer.test.js",
+    "verify:1gb": "tsc -p tsconfig.test.json && node dist/tests/tests/verify-1gb.js",
     "dist": "npm run build && electron-builder --win"
   },
   "dependencies": {
@@ -40,11 +42,13 @@
       "output": "release"
     },
     "files": [
-      "dist/**/*",
+      "dist/electron/**/*",
+      "dist/renderer/**/*",
       "package.json"
     ],
     "win": {
-      "target": "nsis"
+      "target": "nsis",
+      "signAndEditExecutable": false
     },
     "nsis": {
       "oneClick": false,
