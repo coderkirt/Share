@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer, webUtils } from "electron";
-import { IPC_CHANNELS } from "../shared/constants";
-import {
+import type { IPC_CHANNELS as SharedChannels } from "../shared/constants";
+import type {
   AppSettings,
   AppStateSnapshot,
   DropLinkApi,
@@ -12,6 +12,27 @@ import {
   TransferProgress,
   TrustedContact
 } from "../shared/types";
+
+const IPC_CHANNELS: typeof SharedChannels = {
+  GET_STATE: "droplink:get-state",
+  UPDATE_SETTINGS: "droplink:update-settings",
+  REFRESH_DISCOVERY: "droplink:refresh-discovery",
+  PICK_FILES: "droplink:pick-files",
+  PICK_FOLDER: "droplink:pick-folder",
+  PICK_DOWNLOAD_DIR: "droplink:pick-download-dir",
+  OPEN_FOLDER: "droplink:open-folder",
+  SEND_FILES: "droplink:send-files",
+  RESPOND_OFFER: "droplink:respond-offer",
+  CANCEL_TRANSFER: "droplink:cancel-transfer",
+  REMOVE_CONTACT: "droplink:remove-contact",
+  TRUST_CONTACT: "droplink:trust-contact",
+  CLEAR_HISTORY: "droplink:clear-history",
+  STATE_UPDATED: "droplink:state-updated",
+  INCOMING_OFFER: "droplink:incoming-offer",
+  TRANSFER_PROGRESS: "droplink:transfer-progress",
+  TRANSFER_FINISHED: "droplink:transfer-finished",
+  FIREWALL_WARNING: "droplink:firewall-warning"
+};
 
 const api: DropLinkApi = {
   getState: (): Promise<AppStateSnapshot> => ipcRenderer.invoke(IPC_CHANNELS.GET_STATE),

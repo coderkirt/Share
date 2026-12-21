@@ -5,7 +5,8 @@
   "author": "DropLink Contributors",
   "main": "dist/electron/main/index.js",
   "scripts": {
-    "dev": "concurrently -k \"vite\" \"wait-on tcp:5173 && tsc -p tsconfig.main.json && cross-env NODE_ENV=development electron .\"",
+    "dev": "concurrently -k \"vite\" \"wait-on tcp:5173 && tsc -p tsconfig.main.json && cross-env NODE_ENV=development node scripts/launch.js\"",
+    "start": "npm run build:main && node scripts/launch.js",
     "build:main": "tsc -p tsconfig.main.json",
     "build:renderer": "vite build",
     "build": "npm run build:main && npm run build:renderer",
